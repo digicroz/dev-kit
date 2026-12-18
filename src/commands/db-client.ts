@@ -14,10 +14,10 @@ export type Connection = ReturnType<typeof parseDatabaseUrl>;
 
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1', '[::1]'];
 
-export function parseTarget(value: string | undefined): Target {
+export function parseTarget(value: string | undefined, flag = '--target'): Target {
   const target = TARGETS.find((t) => t === (value ?? 'local'));
   if (!target) {
-    throw new Error(`--target must be one of: ${TARGETS.join(', ')}`);
+    throw new Error(`${flag} must be one of: ${TARGETS.join(', ')}`);
   }
   return target;
 }

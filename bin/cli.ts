@@ -35,6 +35,7 @@ import {
 } from '../src/commands/git.js';
 import { init as runInit } from '../src/commands/init.js';
 import { buildAndroidRelease, buildAndroidDebug } from '../src/commands/reactNative.js';
+import { dkRun } from '../src/commands/run.js';
 import { startSpringBootServices, buildSpringBootServices } from '../src/commands/springBoot.js';
 import {
   workspace,
@@ -249,6 +250,20 @@ async function main() {
       commandDescription: (cmd) => `  ${chalk.gray(cmd.description())}`,
       optionTerm: (option) => chalk.green(`  ${option.flags}`),
       optionDescription: (option) => `  ${chalk.gray(option.description)}`,
+    });
+
+  program
+    .command('run')
+    .description(chalk.gray('▶️ Run a command against a target: dk run --env uat -- npm run dev'))
+    .requiredOption('--env <target>', 'local, uat or prod')
+    .argument('<command...>', 'The command, after --')
+    .action(async (command: string[], options: { env?: string }) => {
+      try {
+        await dkRun(command, options);
+      } catch (error) {
+        console.error(chalk.red('Error:'), errorMessage(error));
+        process.exitCode = 1;
+      }
     });
 
   program
