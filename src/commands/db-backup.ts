@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   createReadStream,
@@ -16,17 +16,23 @@ import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createGunzip, createGzip } from 'node:zlib';
 
-import chalk from 'chalk';
-import inquirer from 'inquirer';
-
 import { readConfig } from '../utils/config.js';
 import { errorMessage } from '../utils/errors.js';
 import { ui } from '../utils/ui-helpers.js';
-import { loadEnvFile, parseDatabaseUrl } from './database.js';
+import {
+  clientArgs,
+  clientEnv,
+  confirmWrite,
+  connect,
+  mysqlRows,
+  parseTarget,
+  quoteName,
+  runChild,
+  sqlString,
+  type Connection,
+  type Target,
+} from './db-client.js';
 
-const TARGETS = ['local', 'uat', 'prod'] as const;
-type Target = (typeof TARGETS)[number];
-type Connection = ReturnType<typeof parseDatabaseUrl>;
 type TableCounts = Record<string, number>;
 type Manifest = {
   file: string;
@@ -39,122 +45,9 @@ type Manifest = {
   tables: TableCounts;
 };
 
-const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1', '[::1]'];
 const INSERT_LINE = /^INSERT INTO `((?:[^`]|``)+)` VALUES /;
 const CREATE_LINE = /^CREATE TABLE `((?:[^`]|``)+)` \(/;
 const DEFINER = /DEFINER=`(?:[^`]|``)*`@`(?:[^`]|``)*`/g;
-
-function parseTarget(value: string | undefined): Target {
-  const target = TARGETS.find((t) => t === (value ?? 'local'));
-  if (!target) {
-    throw new Error(`--target must be one of: ${TARGETS.join(', ')}`);
-  }
-  return target;
-}
-
-/** Real env vars win, then `.env.<target>`, then `.env`: loadEnvFile never overwrites a set value. */
-function loadTargetEnv(target: Target): void {
-  if (target !== 'local') {
-    const file = `.env.${target}`;
-    if (!existsSync(file)) {
-      throw new Error(`--target ${target} needs ${file} in this folder`);
-    }
-    loadEnvFile(process.cwd(), file);
-  }
-  loadEnvFile(process.cwd(), '.env');
-}
-
-function adminConnection(target: Target): Connection {
-  loadTargetEnv(target);
-  const db = readConfig()?.database;
-  const envName = db?.dbAdminUrlEnvName ?? db?.dbUrlEnvName;
-  if (db?.dbType !== 'mysql' || !envName) {
-    throw new Error('dk.config.json needs a mysql database with dbAdminUrlEnvName');
-  }
-  const url = process.env[envName];
-  if (!url) {
-    throw new Error(`${envName} is not set for --target ${target}`);
-  }
-  const conn = parseDatabaseUrl(url);
-  ui.info(`DB: ${target}`, `${conn.database} on ${conn.host}`);
-  return conn;
-}
-
-function isLocalHost(host: string): boolean {
-  return LOCAL_HOSTS.includes(host);
-}
-
-function clientArgs(conn: Connection): string[] {
-  const args = [
-    `--host=${conn.host}`,
-    `--port=${conn.port}`,
-    `--user=${conn.username}`,
-    '--default-character-set=utf8mb4',
-  ];
-  // The managed clusters accept any IP, so the connection itself must be encrypted.
-  if (!isLocalHost(conn.host)) {
-    args.push('--ssl-mode=REQUIRED');
-  }
-  return args;
-}
-
-/** The password goes through MYSQL_PWD: command lines are readable by other processes. */
-function clientEnv(conn: Connection): NodeJS.ProcessEnv {
-  return { ...process.env, MYSQL_PWD: conn.password };
-}
-
-async function runChild(
-  command: string,
-  args: string[],
-  env: NodeJS.ProcessEnv,
-  wire?: (child: ChildProcessWithoutNullStreams) => Promise<unknown>,
-): Promise<string> {
-  const child = spawn(command, args, { env });
-  let stdout = '';
-  let stderr = '';
-  child.stderr.on('data', (data: Buffer) => {
-    stderr += data.toString();
-  });
-  if (wire) {
-    await wire(child).catch((error: unknown) => {
-      child.kill();
-      throw error;
-    });
-  } else {
-    child.stdin.end();
-    child.stdout.on('data', (data: Buffer) => {
-      stdout += data.toString();
-    });
-  }
-  const code = await new Promise<number | null>((done, reject) => {
-    if (child.exitCode !== null) {
-      done(child.exitCode);
-      return;
-    }
-    child.on('error', reject);
-    child.on('close', done);
-  });
-  if (code !== 0) {
-    throw new Error(`${command} failed (exit ${code}): ${stderr.trim()}`);
-  }
-  return stdout;
-}
-
-async function mysqlRows(conn: Connection, sql: string): Promise<string[][]> {
-  const out = await runChild(
-    'mysql',
-    [...clientArgs(conn), '--batch', '--skip-column-names', '-e', sql, conn.database],
-    clientEnv(conn),
-  );
-  return out
-    .split('\n')
-    .filter((line) => line.trim() !== '')
-    .map((line) => line.replace(/\r$/, '').split('\t'));
-}
-
-function quoteName(name: string): string {
-  return `\`${name.replaceAll('`', '``')}\``;
-}
 
 async function countTables(conn: Connection): Promise<TableCounts> {
   const tables = await mysqlRows(
@@ -165,10 +58,7 @@ async function countTables(conn: Connection): Promise<TableCounts> {
     return {};
   }
   const sql = tables
-    .map(([name = '']) => {
-      const literal = name.replaceAll('\\', '\\\\').replaceAll("'", "''");
-      return `SELECT '${literal}', COUNT(*) FROM ${quoteName(name)}`;
-    })
+    .map(([name = '']) => `SELECT ${sqlString(name)}, COUNT(*) FROM ${quoteName(name)}`)
     .join(' UNION ALL ');
   const rows = await mysqlRows(conn, sql);
   return Object.fromEntries(rows.map(([name = '', count = '0']) => [name, Number(count)]));
@@ -458,58 +348,17 @@ async function waitForMysql(conn: Connection): Promise<void> {
   throw new Error('Throwaway MySQL did not start within 2 minutes');
 }
 
-function git(args: string[]): string {
-  return spawnSync('git', args, { encoding: 'utf8' }).stdout;
-}
-
-async function confirmWrite(target: Target, conn: Connection, force: boolean): Promise<void> {
-  if (target === 'local') {
-    if (!isLocalHost(conn.host)) {
-      throw new Error(`--target local points at ${conn.host}; restore writes only to localhost`);
-    }
-    return;
-  }
-  if (!force) {
-    throw new Error(`Restoring into ${target} needs --force-target`);
-  }
-  if (git(['status', '--porcelain', '--untracked-files=no']).trim() !== '') {
-    throw new Error('The working tree must be clean to write to uat or prod');
-  }
-  const tagged = git(['tag', '--points-at', 'HEAD'])
-    .split('\n')
-    .some((tag) => tag.startsWith('v'));
-  if (target === 'prod' && !tagged) {
-    throw new Error('Prod is written only from a commit with a v* tag');
-  }
-  if (!process.stdin.isTTY) {
-    if (target === 'prod' && process.env['DK_ALLOW_PROD'] === '1') {
-      return;
-    }
-    throw new Error('Confirming needs a terminal to type the database name');
-  }
-  const answer: { typed: string } = await inquirer.prompt([
-    {
-      type: 'input',
-      name: 'typed',
-      message: `This replaces every table in ${chalk.red(conn.database)} on ${target}. Type the database name:`,
-    },
-  ]);
-  if (answer.typed !== conn.database) {
-    throw new Error('The name did not match; nothing was changed');
-  }
-}
-
 export async function dbBackup(options: { target?: string }): Promise<void> {
-  ui.section('💾 Database Backup', 'gzipped mysqldump plus a manifest');
+  ui.section('ðŸ’¾ Database Backup', 'gzipped mysqldump plus a manifest');
   const target = parseTarget(options.target);
-  const conn = adminConnection(target);
+  const conn = connect(target, 'admin');
   const file = await createBackup(conn, target);
   await verifyBackupFile(file);
   ui.info('Saved', file);
 }
 
 export async function dbBackupVerify(file: string, options: { restore?: boolean }): Promise<void> {
-  ui.section('🔎 Backup Check', basename(file));
+  ui.section('ðŸ”Ž Backup Check', basename(file));
   const manifest = await verifyBackupFile(file);
   if (options.restore) {
     await withThrowawayMysql(async (conn) => {
@@ -523,11 +372,14 @@ export async function dbRestore(
   file: string,
   options: { target?: string; forceTarget?: boolean },
 ): Promise<void> {
-  ui.section('📥 Database Restore', basename(file));
+  ui.section('ðŸ“¥ Database Restore', basename(file));
   const target = parseTarget(options.target);
-  const conn = adminConnection(target);
+  const conn = connect(target, 'admin');
   const manifest = await verifyBackupFile(file);
-  await confirmWrite(target, conn, options.forceTarget === true);
+  if (target !== 'local' && options.forceTarget !== true) {
+    throw new Error(`Restoring into ${target} needs --force-target`);
+  }
+  await confirmWrite(target, conn, 'This replaces every table in');
   if (target !== 'local') {
     ui.info('Safety backup', `Backing up ${target} as it is now, before replacing it`);
     await createBackup(conn, target);

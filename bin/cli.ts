@@ -14,6 +14,14 @@ import { clearCloneConfig, clone } from '../src/commands/clone.js';
 import { updateConfig } from '../src/commands/config.js';
 import { dbStatus, dbDumpCreate, dbDumpApply, dbDropAllTables } from '../src/commands/database.js';
 import { dbBackup, dbBackupVerify, dbRestore } from '../src/commands/db-backup.js';
+import {
+  dbBaseline,
+  dbCheck,
+  dbLock,
+  dbMigrationStatus,
+  dbRecord,
+  dbVerify,
+} from '../src/commands/db-migrations.js';
 import { deployUat, deployProd, releaseNpmPackage } from '../src/commands/deploy.js';
 import { dev } from '../src/commands/dev.js';
 import { doctor } from '../src/commands/doctor.js';
@@ -718,14 +726,68 @@ async function main() {
 
   dbCommand
     .command('status')
-    .description(chalk.gray('🔍 Check database connectivity'))
+    .description(
+      chalk.gray(
+        '🔍 MySQL: each migration applied, pending, edited or unknown; others: connectivity',
+      ),
+    )
+    .option('--target <target>', 'local, uat or prod', 'local')
     .action(async (...args) => {
+      const isMysql = readConfig()?.database?.dbType === 'mysql';
       const cmd = createEnhancedCommand(
-        'Database status check',
-        'Checking database connectivity',
-        dbStatus,
+        'Database status',
+        'Checking the database',
+        isMysql ? dbMigrationStatus : dbStatus,
         true,
       );
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('check')
+    .description(
+      chalk.gray('🧾 Migration rules: lock, frozen files, numbering, destructive markers'),
+    )
+    .option('--remote', 'Also compare with the target database')
+    .option('--target <target>', 'Database for --remote', 'uat')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migration check', 'Checking migrations', dbCheck, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('lock')
+    .description(chalk.gray('🔒 Write migrations.lock; refuses to change files already on main'))
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migration lock', 'Hashing migrations', dbLock, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('baseline')
+    .description(chalk.gray('📌 Create _schema_migrations and record v1..vN without running them'))
+    .requiredOption('--up-to <version>', 'Last version the database already has, e.g. v6')
+    .option('--target <target>', 'local, uat or prod', 'local')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migration baseline', 'Baselining', dbBaseline, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('record <version>')
+    .description(chalk.gray('✍️ Record one migration that was run by hand'))
+    .option('--target <target>', 'local, uat or prod', 'local')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migration record', 'Recording', dbRecord, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('verify')
+    .description(chalk.gray('✅ Fail if an applied migration was edited or has no file'))
+    .option('--target <target>', 'local, uat or prod', 'local')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migration verify', 'Verifying', dbVerify, true);
       await cmd.execute(...args);
     });
 

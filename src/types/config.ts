@@ -18,6 +18,7 @@ export type DatabaseConfig = {
   migrationsDir?: string;
   dbUrlEnvName?: string;
   dbAdminUrlEnvName?: string;
+  lockFile?: string;
   mysqlVersion?: string;
   dbName?: string;
   dbType?: DatabaseType;
