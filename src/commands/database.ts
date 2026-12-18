@@ -18,12 +18,15 @@ import { readConfig } from '../utils/config.js';
 import { errorMessage } from '../utils/errors';
 import { ui } from '../utils/ui-helpers.js';
 
-// Load environment variables from .env file in the current working directory
-function loadEnvFile(rootDir: string = process.cwd()): {
+// Load environment variables from an env file in the current working directory
+export function loadEnvFile(
+  rootDir: string = process.cwd(),
+  fileName = '.env',
+): {
   loaded: boolean;
   path?: string;
 } {
-  const envPath = join(rootDir, '.env');
+  const envPath = join(rootDir, fileName);
 
   if (!existsSync(envPath)) {
     return { loaded: false };
@@ -482,7 +485,7 @@ function getNextDumpVersion(dumpsDir: string): number {
 }
 
 // Parse database URL to extract connection parameters
-function parseDatabaseUrl(url: string): {
+export function parseDatabaseUrl(url: string): {
   host: string;
   port: number;
   username: string;
@@ -493,8 +496,8 @@ function parseDatabaseUrl(url: string): {
   return {
     host: urlObj.hostname,
     port: parseInt(urlObj.port) || 3306,
-    username: urlObj.username,
-    password: urlObj.password,
+    username: decodeURIComponent(urlObj.username),
+    password: decodeURIComponent(urlObj.password),
     database: urlObj.pathname.slice(1).split('?')[0] ?? '', // Remove leading slash and query params
   };
 }
