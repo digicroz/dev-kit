@@ -17,7 +17,7 @@ import {
   type Connection,
 } from './db-client.js';
 
-type Migration = { version: number; file: string; sha256: string; sql: string };
+export type Migration = { version: number; file: string; sha256: string; sql: string };
 type Applied = {
   version: number;
   file: string;
@@ -30,7 +30,7 @@ type State = 'applied' | 'pending' | 'edited' | 'unknown';
 type Row = { version: number; file: string; state: State; applied?: Applied };
 
 const FILE_NAME = /^v(\d+)_[a-z0-9_]+\.sql$/;
-const TABLE = '_schema_migrations';
+export const TABLE = '_schema_migrations';
 const MAIN = 'origin/main';
 const LOCK_HEADER =
   '# dk db lock: sha256 of each migration (LF line endings). Written by `dk db lock`; never edit by hand.';
@@ -42,7 +42,7 @@ export function hashSql(text: string): string {
     .digest('hex');
 }
 
-function paths(): { dir: string; lock: string } {
+export function paths(): { dir: string; lock: string } {
   const db = readConfig()?.database;
   const dir = db?.migrationsDir;
   if (!dir) {
@@ -162,13 +162,13 @@ function ruleProblems(
   return problems;
 }
 
-function report(title: string, problems: string[]): void {
+export function report(title: string, problems: string[]): void {
   if (problems.length > 0) {
     throw new Error(`${title}\n  ${problems.join('\n  ')}`);
   }
 }
 
-function loadChecked(): { migrations: Migration[]; problems: string[] } {
+export function loadChecked(): { migrations: Migration[]; problems: string[] } {
   const { dir, lock } = paths();
   const migrations = readMigrations(dir);
   const lockMap = parseLock(existsSync(lock) ? readFileSync(lock, 'utf8') : '');
@@ -187,7 +187,7 @@ async function hasTable(conn: Connection): Promise<boolean> {
   return rows[0]?.[0] === '1';
 }
 
-async function readApplied(conn: Connection): Promise<Applied[] | null> {
+export async function readApplied(conn: Connection): Promise<Applied[] | null> {
   if (!(await hasTable(conn))) {
     return null;
   }
@@ -229,7 +229,7 @@ export function compare(migrations: Migration[], applied: Applied[]): Row[] {
 }
 
 /** Pending files below the highest applied version: a hotfix or a branch that merged late. */
-function outOfOrder(rows: Row[]): Row[] {
+export function outOfOrder(rows: Row[]): Row[] {
   const highest = Math.max(0, ...rows.filter((r) => r.applied).map((r) => r.version));
   return rows.filter((r) => r.state === 'pending' && r.version < highest);
 }
@@ -239,10 +239,10 @@ function whoRuns(): string {
   return `${name} on ${hostname()}`;
 }
 
-async function insertRows(
+export async function insertRows(
   conn: Connection,
   migrations: Migration[],
-  method: 'baseline' | 'record',
+  method: 'baseline' | 'record' | 'migrate',
 ) {
   const values = migrations.map(
     (m) =>
@@ -270,6 +270,10 @@ const APPEND_ONLY = ['UPDATE', 'DELETE'].map(
     `FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${TABLE} is append-only'`,
 );
 
+export async function createMigrationsTable(conn: Connection): Promise<void> {
+  await mysqlRows(conn, [CREATE_TABLE, ...APPEND_ONLY].join(';\n'));
+}
+
 const STATE_COLOR: Record<State, (text: string) => string> = {
   applied: chalk.green,
   pending: chalk.yellow,
@@ -295,7 +299,7 @@ async function readState(target: string | undefined) {
   return { conn, migrations, applied, rows: compare(migrations, applied ?? []) };
 }
 
-function driftProblems(rows: Row[]): string[] {
+export function driftProblems(rows: Row[]): string[] {
   return rows
     .filter((r) => r.state === 'edited' || r.state === 'unknown')
     .map((r) =>
@@ -373,7 +377,7 @@ export async function dbBaseline(options: { upTo?: string; target?: string }): P
       `${TABLE} already has rows on ${conn.database}: baseline runs once per database`,
     );
   }
-  await mysqlRows(conn, [CREATE_TABLE, ...APPEND_ONLY].join(';\n'));
+  await createMigrationsTable(conn);
   await insertRows(conn, covered, 'baseline');
   ui.success('Baseline written', `${covered.length} migrations recorded on ${conn.database}`);
 }

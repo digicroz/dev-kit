@@ -19,6 +19,8 @@ export type DatabaseConfig = {
   dbUrlEnvName?: string;
   dbAdminUrlEnvName?: string;
   lockFile?: string;
+  baselineDir?: string;
+  maskFile?: string;
   mysqlVersion?: string;
   dbName?: string;
   dbType?: DatabaseType;

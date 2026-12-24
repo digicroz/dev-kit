@@ -29,6 +29,7 @@ import {
   quoteName,
   runChild,
   sqlString,
+  targetEnv,
   type Connection,
   type Target,
 } from './db-client.js';
@@ -165,8 +166,8 @@ function fail(title: string, problems: string[]): never {
   throw new Error(`${title}\n  ${problems.join('\n  ')}`);
 }
 
-function backupDir(): string {
-  const dir = process.env['DK_BACKUP_DIR'];
+function backupDir(target: Target): string {
+  const dir = targetEnv(target)['DK_BACKUP_DIR'];
   if (!dir) {
     throw new Error('Set DK_BACKUP_DIR to a folder outside every repo and synced folder');
   }
@@ -178,9 +179,9 @@ function backupDir(): string {
   return resolve(dir);
 }
 
-async function createBackup(conn: Connection, target: Target): Promise<string> {
+export async function createBackup(conn: Connection, target: Target): Promise<string> {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').slice(0, 15);
-  const file = join(backupDir(), `${conn.database}_${target}_${stamp}.sql.gz`);
+  const file = join(backupDir(target), `${conn.database}_${target}_${stamp}.sql.gz`);
   const partial = `${file}.partial`;
   const args = [
     ...clientArgs(conn),
@@ -277,7 +278,8 @@ async function* toSqlText(lines: AsyncIterable<string>): AsyncGenerator<string> 
   }
 }
 
-async function replaceDatabase(conn: Connection, file: string): Promise<void> {
+/** Empties a database: every view and table goes, foreign keys or not. */
+export async function dropAllObjects(conn: Connection): Promise<void> {
   const objects = await mysqlRows(
     conn,
     'SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = DATABASE()',
@@ -292,6 +294,10 @@ async function replaceDatabase(conn: Connection, file: string): Promise<void> {
     ...(tables.length > 0 ? [`DROP TABLE IF EXISTS ${tables.join(', ')}`] : []),
   ];
   await mysqlRows(conn, drops.join('; '));
+}
+
+async function replaceDatabase(conn: Connection, file: string): Promise<void> {
+  await dropAllObjects(conn);
   const spinner = ui.createSpinner(`Loading ${basename(file)} into ${conn.database}...`);
   spinner.start();
   try {

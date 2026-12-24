@@ -14,6 +14,7 @@ import { clearCloneConfig, clone } from '../src/commands/clone.js';
 import { updateConfig } from '../src/commands/config.js';
 import { dbStatus, dbDumpCreate, dbDumpApply, dbDropAllTables } from '../src/commands/database.js';
 import { dbBackup, dbBackupVerify, dbRestore } from '../src/commands/db-backup.js';
+import { dbClone, dbMigrate } from '../src/commands/db-migrate.js';
 import {
   dbBaseline,
   dbCheck,
@@ -794,6 +795,29 @@ async function main() {
     .option('--target <target>', 'local, uat or prod', 'local')
     .action(async (...args) => {
       const cmd = createEnhancedCommand('Migration record', 'Recording', dbRecord, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('migrate')
+    .description(chalk.gray('🚚 Apply pending migrations in order (prod: backup first)'))
+    .option('--target <target>', 'local, uat or prod', 'local')
+    .option(
+      '--allow-out-of-order',
+      'Apply files below the highest applied version (after a hotfix)',
+    )
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migrate', 'Migrating', dbMigrate, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('clone <source>')
+    .description(
+      chalk.gray("🧬 Rebuild local from the files at uat's versions, copy uat's rows, mask"),
+    )
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Clone', 'Cloning', dbClone, true);
       await cmd.execute(...args);
     });
 

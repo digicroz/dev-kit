@@ -1,12 +1,13 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { parseEnv } from 'node:util';
 
 import chalk from 'chalk';
 import inquirer from 'inquirer';
 
 import { readConfig } from '../utils/config.js';
 import { ui } from '../utils/ui-helpers.js';
-import { loadEnvFile, parseDatabaseUrl } from './database.js';
+import { parseDatabaseUrl } from './database.js';
 
 const TARGETS = ['local', 'uat', 'prod'] as const;
 export type Target = (typeof TARGETS)[number];
@@ -22,21 +23,24 @@ export function parseTarget(value: string | undefined, flag = '--target'): Targe
   return target;
 }
 
-/** Real env vars win, then `.env.<target>`, then `.env`: loadEnvFile never overwrites a set value. */
-function loadTargetEnv(target: Target): void {
-  if (target !== 'local') {
-    const file = `.env.${target}`;
-    if (!existsSync(file)) {
-      throw new Error(`--target ${target} needs ${file} in this folder`);
-    }
-    loadEnvFile(process.cwd(), file);
+/**
+ * A target's variables: real env vars win, then `.env.<target>`, then `.env`. Read, never loaded
+ * into process.env, so one command can talk to two targets (clone).
+ */
+export function targetEnv(target: Target): Record<string, string | undefined> {
+  const file = `.env.${target}`;
+  if (target !== 'local' && !existsSync(file)) {
+    throw new Error(`--target ${target} needs ${file} in this folder`);
   }
-  loadEnvFile(process.cwd(), '.env');
+  const files = target === 'local' ? ['.env'] : ['.env', file];
+  const fromFiles = files
+    .filter((name) => existsSync(name))
+    .map((name) => parseEnv(readFileSync(name, 'utf8')));
+  return Object.assign({}, ...fromFiles, process.env);
 }
 
 /** `admin` changes the schema; `user` (CRUD only) is enough for reading. */
 export function connect(target: Target, role: 'admin' | 'user'): Connection {
-  loadTargetEnv(target);
   const db = readConfig()?.database;
   const envName = role === 'admin' ? (db?.dbAdminUrlEnvName ?? db?.dbUrlEnvName) : db?.dbUrlEnvName;
   if (db?.dbType !== 'mysql' || !envName) {
@@ -44,7 +48,7 @@ export function connect(target: Target, role: 'admin' | 'user'): Connection {
       'dk.config.json needs a mysql database with dbUrlEnvName and dbAdminUrlEnvName',
     );
   }
-  const url = process.env[envName];
+  const url = targetEnv(target)[envName];
   if (!url) {
     throw new Error(`${envName} is not set for --target ${target}`);
   }
@@ -125,6 +129,14 @@ export async function mysqlRows(conn: Connection, sql: string): Promise<string[]
     .map((line) => line.replace(/\r$/, '').split('\t'));
 }
 
+/** Runs a whole SQL file the way the mysql client does; stops at the first failing statement. */
+export async function runSql(conn: Connection, sql: string): Promise<void> {
+  await runChild('mysql', [...clientArgs(conn), conn.database], clientEnv(conn), async (child) => {
+    child.stdout.resume();
+    child.stdin.end(sql);
+  });
+}
+
 export function quoteName(name: string): string {
   return `\`${name.replaceAll('`', '``')}\``;
 }
@@ -159,10 +171,12 @@ export async function confirmWrite(
     throw new Error('Prod is written only from a commit with a v* tag');
   }
   if (!process.stdin.isTTY) {
-    if (target === 'prod' && process.env['DK_ALLOW_PROD'] === '1') {
+    // Only a real env var (a CI secret, the infra server) may stand in for typing; never an env file.
+    const allowVar = `DK_ALLOW_${target.toUpperCase()}`;
+    if (process.env[allowVar] === '1') {
       return;
     }
-    throw new Error('Confirming needs a terminal to type the database name');
+    throw new Error(`Confirming needs a terminal to type the database name, or ${allowVar}=1`);
   }
   const answer: { typed: string } = await inquirer.prompt([
     {
