@@ -51,8 +51,8 @@ cd dev-kit
 npm install
 npm run build
 
-# Install globally from source
-npm install -g .
+# Run your local build (see Local Testing below)
+node dist/cli.js --help
 ```
 
 ## 🎯 Quick Commands
@@ -193,6 +193,33 @@ npm run build      # Build once
 npm run dev        # Build and watch for changes
 ```
 
+### Local Testing
+
+Use `dkl` to run your local build, so it stays separate from the published `dk`.
+
+On Windows, create `dkl.cmd` in a folder on your PATH:
+
+```bat
+@node "C:\path\to\dev-kit\dist\cli.js" %*
+```
+
+On macOS or Linux, add an alias to your shell profile:
+
+```bash
+alias dkl='node "/path/to/dev-kit/dist/cli.js"'
+```
+
+Then build and run it from any project:
+
+```bash
+npm run build      # In this repo, after each change (or keep npm run dev running)
+dkl doctor         # Your local build
+dk doctor          # The published version
+```
+
+`dkl` runs real commands, so `dkl deploy prod` really deploys. See [LOCAL_DEV.md](LOCAL_DEV.md) for
+more detail, including how to test without touching your real config.
+
 ### Available Scripts
 
 ```bash
@@ -272,8 +299,7 @@ We welcome contributions! Here's how to get started:
 5. **Build and test**
    ```bash
    npm run build
-   npm install -g .  # Install your changes globally
-   dk doctor        # Test the installation
+   dkl doctor        # Run your local build, see Local Testing above
    ```
 6. **Submit a pull request**
 
