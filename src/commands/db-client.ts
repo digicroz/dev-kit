@@ -39,6 +39,22 @@ export function targetEnv(target: Target): Record<string, string | undefined> {
   return Object.assign({}, ...fromFiles, process.env);
 }
 
+/**
+ * A database URL never falls back to `.env` for uat or prod: a command that says "uat" would
+ * otherwise write to whatever database `.env` holds.
+ */
+export function targetUrl(target: Target, envName: string): string {
+  const env = targetEnv(target);
+  const file = target === 'local' ? '.env' : `.env.${target}`;
+  const own = existsSync(file) ? parseEnv(readFileSync(file, 'utf8')) : {};
+  const url = process.env[envName] ?? own[envName];
+  if (!url) {
+    const where = env[envName] ? `; the one in .env is not used for ${target}` : '';
+    throw new Error(`${envName} is not set in ${file}${where}`);
+  }
+  return url;
+}
+
 /** `admin` changes the schema; `user` (CRUD only) is enough for reading. */
 export function connect(target: Target, role: 'admin' | 'user'): Connection {
   const db = readConfig()?.database;
@@ -48,11 +64,7 @@ export function connect(target: Target, role: 'admin' | 'user'): Connection {
       'dk.config.json needs a mysql database with dbUrlEnvName and dbAdminUrlEnvName',
     );
   }
-  const url = targetEnv(target)[envName];
-  if (!url) {
-    throw new Error(`${envName} is not set for --target ${target}`);
-  }
-  const conn = parseDatabaseUrl(url);
+  const conn = parseDatabaseUrl(targetUrl(target, envName));
   ui.info(`DB: ${target}`, `${conn.database} on ${conn.host}`);
   return conn;
 }
