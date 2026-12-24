@@ -13,6 +13,16 @@ import { clean } from '../src/commands/clean.js';
 import { clearCloneConfig, clone } from '../src/commands/clone.js';
 import { updateConfig } from '../src/commands/config.js';
 import { dbStatus, dbDumpCreate, dbDumpApply, dbDropAllTables } from '../src/commands/database.js';
+import { dbBackup, dbBackupVerify, dbRestore } from '../src/commands/db-backup.js';
+import { dbClone, dbMigrate } from '../src/commands/db-migrate.js';
+import {
+  dbBaseline,
+  dbCheck,
+  dbLock,
+  dbMigrationStatus,
+  dbRecord,
+  dbVerify,
+} from '../src/commands/db-migrations.js';
 import { deployUat, deployProd, releaseNpmPackage } from '../src/commands/deploy.js';
 import { dev } from '../src/commands/dev.js';
 import { doctor } from '../src/commands/doctor.js';
@@ -26,6 +36,7 @@ import {
 } from '../src/commands/git.js';
 import { init as runInit } from '../src/commands/init.js';
 import { buildAndroidRelease, buildAndroidDebug } from '../src/commands/reactNative.js';
+import { dkRun } from '../src/commands/run.js';
 import { startSpringBootServices, buildSpringBootServices } from '../src/commands/springBoot.js';
 import {
   workspace,
@@ -240,6 +251,20 @@ async function main() {
       commandDescription: (cmd) => `  ${chalk.gray(cmd.description())}`,
       optionTerm: (option) => chalk.green(`  ${option.flags}`),
       optionDescription: (option) => `  ${chalk.gray(option.description)}`,
+    });
+
+  program
+    .command('run')
+    .description(chalk.gray('▶️ Run a command against a target: dk run --env uat -- npm run dev'))
+    .requiredOption('--env <target>', 'local, uat or prod')
+    .argument('<command...>', 'The command, after --')
+    .action(async (command: string[], options: { env?: string }) => {
+      try {
+        await dkRun(command, options);
+      } catch (error) {
+        console.error(chalk.red('Error:'), errorMessage(error));
+        process.exitCode = 1;
+      }
     });
 
   program
@@ -717,14 +742,91 @@ async function main() {
 
   dbCommand
     .command('status')
-    .description(chalk.gray('🔍 Check database connectivity'))
+    .description(
+      chalk.gray(
+        '🔍 MySQL: each migration applied, pending, edited or unknown; others: connectivity',
+      ),
+    )
+    .option('--target <target>', 'local, uat or prod', 'local')
     .action(async (...args) => {
+      const isMysql = readConfig()?.database?.dbType === 'mysql';
       const cmd = createEnhancedCommand(
-        'Database status check',
-        'Checking database connectivity',
-        dbStatus,
+        'Database status',
+        'Checking the database',
+        isMysql ? dbMigrationStatus : dbStatus,
         true,
       );
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('check')
+    .description(
+      chalk.gray('🧾 Migration rules: lock, frozen files, numbering, destructive markers'),
+    )
+    .option('--remote', 'Also compare with the target database')
+    .option('--target <target>', 'Database for --remote', 'uat')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migration check', 'Checking migrations', dbCheck, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('lock')
+    .description(chalk.gray('🔒 Write migrations.lock; refuses to change files already on main'))
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migration lock', 'Hashing migrations', dbLock, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('baseline')
+    .description(chalk.gray('📌 Create _schema_migrations and record v1..vN without running them'))
+    .requiredOption('--up-to <version>', 'Last version the database already has, e.g. v6')
+    .option('--target <target>', 'local, uat or prod', 'local')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migration baseline', 'Baselining', dbBaseline, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('record <version>')
+    .description(chalk.gray('✍️ Record one migration that was run by hand'))
+    .option('--target <target>', 'local, uat or prod', 'local')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migration record', 'Recording', dbRecord, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('migrate')
+    .description(chalk.gray('🚚 Apply pending migrations in order (prod: backup first)'))
+    .option('--target <target>', 'local, uat or prod', 'local')
+    .option(
+      '--allow-out-of-order',
+      'Apply files below the highest applied version (after a hotfix)',
+    )
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migrate', 'Migrating', dbMigrate, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('clone <source>')
+    .description(
+      chalk.gray("🧬 Rebuild local from the files at uat's versions, copy uat's rows, mask"),
+    )
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Clone', 'Cloning', dbClone, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('verify')
+    .description(chalk.gray('✅ Fail if an applied migration was edited or has no file'))
+    .option('--target <target>', 'local, uat or prod', 'local')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Migration verify', 'Verifying', dbVerify, true);
       await cmd.execute(...args);
     });
 
@@ -757,6 +859,36 @@ async function main() {
         true,
       );
       await cmd.execute({ version }, ...args);
+    });
+
+  dbCommand
+    .command('backup')
+    .description(chalk.gray('💾 Gzipped backup with a manifest, saved in DK_BACKUP_DIR'))
+    .option('--target <target>', 'local, uat or prod', 'local')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Database backup', 'Backing up', dbBackup, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('backup-verify <file>')
+    .description(
+      chalk.gray('🔎 Check a backup file; --restore also loads it into a throwaway MySQL'),
+    )
+    .option('--restore', 'Restore into a throwaway Docker MySQL and compare row counts')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Backup check', 'Checking backup', dbBackupVerify, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('restore <file>')
+    .description(chalk.gray('📥 Replace a database with a backup, then compare row counts'))
+    .option('--target <target>', 'local, uat or prod', 'local')
+    .option('--force-target', 'Required to restore into uat or prod')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Database restore', 'Restoring', dbRestore, true);
+      await cmd.execute(...args);
     });
 
   // Database drop commands
