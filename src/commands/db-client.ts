@@ -29,9 +29,6 @@ export function parseTarget(value: string | undefined, flag = '--target'): Targe
  */
 export function targetEnv(target: Target): Record<string, string | undefined> {
   const file = `.env.${target}`;
-  if (target !== 'local' && !existsSync(file)) {
-    throw new Error(`--target ${target} needs ${file} in this folder`);
-  }
   const files = target === 'local' ? ['.env'] : ['.env', file];
   const fromFiles = files
     .filter((name) => existsSync(name))
@@ -50,7 +47,7 @@ export function targetUrl(target: Target, envName: string): string {
   const url = process.env[envName] ?? own[envName];
   if (!url) {
     const where = env[envName] ? `; the one in .env is not used for ${target}` : '';
-    throw new Error(`${envName} is not set in ${file}${where}`);
+    throw new Error(`${envName} is not set in ${file} or the environment${where}`);
   }
   return url;
 }
