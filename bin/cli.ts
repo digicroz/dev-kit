@@ -868,7 +868,8 @@ async function main() {
 
   dbCommand
     .command('build')
-    .description(chalk.gray('🏗️ Run every migration in an empty local database, for checks'))
+    .description(chalk.gray('🏗️ Run every migration in an empty throwaway database, for checks'))
+    .option('--run <command>', 'A command to run while that database exists, with its URL')
     .option('--target <target>', 'Whose files to include: uat or prod', 'prod')
     .action(async (...args) => {
       const cmd = createEnhancedCommand('Clean build', 'Building', dbBuild, true);

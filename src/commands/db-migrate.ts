@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -415,17 +416,34 @@ export async function dbReset(): Promise<void> {
   });
 }
 
-/** A clean build for tests and `prisma db pull`: the final structure, in the order prod runs it. */
-export async function dbBuild(options: { target?: string }): Promise<void> {
-  ui.section('🏗️ Clean Build', 'every migration in an empty local database');
-  const conn = connect('local', 'admin');
-  const migrations = loadChecked();
-  await confirmWrite('local', conn, 'This builds');
-  if ((await tableCount(conn)) > 0) {
-    throw new Error(`${conn.database} is not empty`);
+/** Runs a command with the project's database variables set to `conn`. */
+async function runWith(conn: Connection, command: string): Promise<void> {
+  const db = readConfig()?.database;
+  const url = `mysql://${encodeURIComponent(conn.username)}:${encodeURIComponent(conn.password)}@${conn.host}:${conn.port}/${conn.database}`;
+  const names = [db?.dbUrlEnvName, db?.dbAdminUrlEnvName].filter((name) => name !== undefined);
+  const env = { ...process.env, ...Object.fromEntries(names.map((name) => [name, url])) };
+  const code = await new Promise<number | null>((done, reject) => {
+    const child = spawn(command, { env, shell: true, stdio: 'inherit' });
+    child.on('error', reject);
+    child.on('close', done);
+  });
+  if (code !== 0) {
+    throw new Error(`"${command}" failed (exit ${code})`);
   }
-  await buildFrom(conn, migrations, sideOf(parseTarget(options.target ?? 'prod')));
-  ui.success('Built', `${migrations.length} migrations in ${conn.database}`);
+}
+
+/** A clean build for checks: the final structure, in the order prod runs it, and a command on it. */
+export async function dbBuild(options: { target?: string; run?: string }): Promise<void> {
+  ui.section('🏗️ Clean Build', 'every migration in an empty throwaway database');
+  const migrations = loadChecked();
+  await withScratch(async (make) => {
+    const conn = await make();
+    await buildFrom(conn, migrations, sideOf(parseTarget(options.target ?? 'prod')));
+    ui.success('Built', `${migrations.length} migrations`);
+    if (options.run) {
+      await runWith(conn, options.run);
+    }
+  });
 }
 
 type Mask = Record<string, Record<string, string>>;
