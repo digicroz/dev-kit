@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 import type { RowDataPacket } from 'mysql2/promise';
@@ -7,114 +8,110 @@ import type { RowDataPacket } from 'mysql2/promise';
 import { readConfig } from '../utils/config.js';
 import { errorMessage } from '../utils/errors.js';
 import { ui } from '../utils/ui-helpers.js';
-import { createBackup, dropAllObjects } from './db-backup.js';
+import {
+  countTables,
+  createBackup,
+  dropAllObjects,
+  replaceDatabase,
+  verifyBackupFile,
+} from './db-backup.js';
 import {
   clientArgs,
   clientEnv,
   confirmWrite,
   connect,
-  isLocalHost,
   mysqlRows,
+  openSession,
   parseTarget,
   quoteName,
   runChild,
   runSql,
   type Connection,
+  type Target,
 } from './db-client.js';
+import { buildFrom, driftOf, newestBaseline, planCatchUp, replay } from './db-drafts.js';
+import { databaseDir, loadChecked, report, type Migration } from './db-files.js';
 import {
-  compare,
-  createMigrationsTable,
-  driftProblems,
+  changedProblems,
+  failedProblems,
+  highestKey,
   insertRows,
-  loadChecked,
+  latest,
   outOfOrder,
-  readApplied,
-  report,
-  TABLE,
-  type Migration,
+  prepareHistoryTable,
+  printRows,
+  readHistory,
+  readRows,
+  sideOf,
+  type Applied,
+  type NewRow,
+  type Row,
 } from './db-migrations.js';
+import { referenceProblems } from './db-reference.js';
+import { copyDatabase, withScratch } from './db-scratch.js';
+import { readStructure, structureDifferences, TABLE } from './db-structure.js';
 
-const BASELINE_NAME = /^v(\d+)_baseline\.sql$/;
 const CHECK_LINE = /^-- check: (.+)$/gm;
-
-function databaseDir(): string {
-  const dir = readConfig()?.database?.migrationsDir;
-  if (!dir) {
-    throw new Error('dk.config.json needs database.migrationsDir');
-  }
-  return dirname(dir);
-}
-
-/** The newest `vN_baseline.sql` that does not go past `upTo`. */
-function newestBaseline(upTo: number): { version: number; path: string } | null {
-  const dir = readConfig()?.database?.baselineDir ?? join(databaseDir(), 'baseline');
-  if (!existsSync(dir)) {
-    return null;
-  }
-  let best: { version: number; path: string } | null = null;
-  for (const file of readdirSync(dir)) {
-    const version = Number(BASELINE_NAME.exec(file)?.[1]);
-    if (version <= upTo && version > (best?.version ?? 0)) {
-      best = { version, path: join(dir, file) };
-    }
-  }
-  return best;
-}
+/** A change that waits longer for a table blocks every query after it. */
+const LOCK_SECONDS = 10;
 
 /** `-- check:` lines run before their file; a row with anything but 0 stops the migration. */
 export function checksIn(sql: string): string[] {
   return [...sql.matchAll(CHECK_LINE)].map((match) => (match[1] ?? '').trim());
 }
 
-async function applyOne(conn: Connection, migration: Migration): Promise<void> {
-  for (const check of checksIn(migration.sql)) {
-    const rows = await mysqlRows(conn, check);
-    if (rows.some((row) => row.some((value) => value !== '0'))) {
-      throw new Error(`${migration.file} was not run: its check found rows\n  ${check}`);
-    }
+type Options = {
+  target?: string;
+  patch?: boolean;
+  allowOutOfOrder?: boolean;
+  dryRun?: boolean;
+  updateFile?: string;
+  approved?: string;
+  backup?: boolean;
+};
+type Work = { conn: Connection; target: Target; migrations: Migration[] };
+
+/** Writes `start` first: whatever breaks off from here on is seen as failed. */
+async function runRecorded(
+  { conn, target }: Work,
+  { rows, sql, name }: { rows: readonly NewRow[]; sql: string; name: string },
+): Promise<void> {
+  const [first] = rows;
+  if (!first) {
+    return;
   }
-  ui.info('Applying', migration.file);
+  await insertRows(
+    conn,
+    rows.map(({ file }) => ({ file, method: 'start' })),
+  );
+  const started = Date.now();
+  const limit = target === 'local' ? '' : `SET SESSION lock_wait_timeout = ${LOCK_SECONDS};\n`;
   try {
-    await runSql(conn, migration.sql);
+    await runSql(conn, limit + sql);
   } catch (error) {
     throw new Error(
-      `${migration.file} failed; statements before the error may have run (MySQL cannot undo DDL). ` +
-        `Fix it in a new migration, or restore the backup.\n  ${errorMessage(error)}`,
+      `${name} failed; statements before the error may have run (MySQL cannot undo DDL). Nothing after it ran. ` +
+        `dk db status says how to go on\n  ${errorMessage(error)}`,
       { cause: error },
     );
   }
-  try {
-    await insertRows(conn, [migration], 'migrate');
-  } catch (error) {
-    throw new Error(
-      `${migration.file} ran but was not recorded: run dk db record v${migration.version}\n  ${errorMessage(error)}`,
-      { cause: error },
-    );
-  }
+  await insertRows(conn, rows);
+  ui.success('Applied', `${name} in ${((Date.now() - started) / 1000).toFixed(1)}s`);
 }
 
-/** Builds an empty database: newest baseline, then each wanted file in order, all recorded. */
-async function buildFresh(
-  conn: Connection,
-  migrations: Migration[],
-  wanted: (version: number) => boolean,
-): Promise<number> {
-  const highest = Math.max(0, ...migrations.filter((m) => wanted(m.version)).map((m) => m.version));
-  const baseline = newestBaseline(highest);
-  if (baseline) {
-    ui.info('Loading baseline', baseline.path);
-    await runSql(conn, readFileSync(baseline.path, 'utf8'));
+async function applyOne(work: Work, m: Migration): Promise<void> {
+  if (m.only !== null && m.only !== sideOf(work.target)) {
+    await insertRows(work.conn, [{ file: m, method: 'skip' }]);
+    ui.info('Skipped', `${m.file} is only for ${m.only}`);
+    return;
   }
-  await createMigrationsTable(conn);
-  const covered = migrations.filter((m) => m.version <= (baseline?.version ?? 0));
-  if (covered.length > 0) {
-    await insertRows(conn, covered, 'baseline');
+  for (const check of checksIn(m.sql)) {
+    const rows = await mysqlRows(work.conn, check);
+    if (rows.some((row) => row.some((value) => value !== '0'))) {
+      throw new Error(`${m.file} was not run: its check found rows\n  ${check}`);
+    }
   }
-  const rest = migrations.filter((m) => m.version > (baseline?.version ?? 0) && wanted(m.version));
-  for (const migration of rest) {
-    await applyOne(conn, migration);
-  }
-  return covered.length + rest.length;
+  await runRecorded(work, { rows: [{ file: m, method: 'migrate' }], sql: m.sql, name: m.file });
 }
 
 async function tableCount(conn: Connection): Promise<number> {
@@ -125,18 +122,24 @@ async function tableCount(conn: Connection): Promise<number> {
   return Number(rows[0]?.[0]);
 }
 
+/** An empty database gets the newest baseline, and then runs the files like any other. */
+async function startEmpty({ conn, migrations }: Work): Promise<void> {
+  const baseline = newestBaseline(Math.max(0, ...migrations.map((m) => m.version)));
+  if (baseline) {
+    ui.info('Loading baseline', baseline.path);
+    await runSql(conn, readFileSync(baseline.path, 'utf8'));
+  }
+  await prepareHistoryTable(conn);
+  const covered = migrations.filter((m) => m.version <= (baseline?.version ?? 0));
+  await insertRows(
+    conn,
+    covered.map((file) => ({ file, method: 'baseline' })),
+  );
+}
+
 /** A session holding GET_LOCK for the whole run, so two migrates on one database never overlap. */
 async function withMigrateLock(conn: Connection, run: () => Promise<void>): Promise<void> {
-  const mysql = await import('mysql2/promise');
-  const session = await mysql.createConnection({
-    host: conn.host,
-    port: conn.port,
-    user: conn.username,
-    password: conn.password,
-    database: conn.database,
-    // Same as the mysql client's ssl-mode=REQUIRED: encrypted; the managed CA is not installed here.
-    ...(isLocalHost(conn.host) ? {} : { ssl: { rejectUnauthorized: false } }),
-  });
+  const session = await openSession(conn);
   try {
     const [rows] = await session.query<RowDataPacket[]>('SELECT GET_LOCK(?, 0) AS got', [
       `dk_migrate_${conn.database}`,
@@ -150,64 +153,279 @@ async function withMigrateLock(conn: Connection, run: () => Promise<void>): Prom
   }
 }
 
-async function migratePending(
-  conn: Connection,
-  migrations: Migration[],
-  options: { allowOutOfOrder: boolean; backup: () => Promise<unknown> },
-): Promise<void> {
-  const applied = await readApplied(conn);
-  if (!applied) {
-    if ((await tableCount(conn)) > 0) {
-      throw new Error(`${conn.database} has tables but no ${TABLE}: run dk db baseline first`);
-    }
-    const count = await buildFresh(conn, migrations, () => true);
-    ui.success('Built from the files', `${count} migrations recorded on ${conn.database}`);
-    return;
-  }
-  const rows = compare(migrations, applied);
-  report('Database and files disagree', driftProblems(rows));
+/** The files that a run would apply, in order. Throws when the order or the state forbids it. */
+export function selectPending(rows: Row[], target: Target, options: Options): Migration[] {
+  report('A migration failed here before', failedProblems(rows));
   const late = outOfOrder(rows);
-  if (late.length > 0 && !options.allowOutOfOrder) {
+  const pending = rows.filter((row) => row.state === 'pending').flatMap((r) => r.migration ?? []);
+  if (target === 'prod') {
+    report('Prod runs what was approved, and these files changed', changedProblems(rows));
     report(
-      'Pending files sit below an applied version (a hotfix went first); rerun with --allow-out-of-order',
-      late.map((r) => r.file),
+      'Prod runs in strict order, and these are below its last version',
+      late.map((row) => row.file),
+    );
+    if (options.patch) {
+      const last = Math.floor(highestKey(rows) / 1000);
+      return pending.filter((m) => m.patch > 0 && m.version === last);
+    }
+    return pending;
+  }
+  if (!options.allowOutOfOrder) {
+    report(
+      'These are below the last version here; renumber them, or rerun with --allow-out-of-order',
+      late.filter((row) => row.migration?.patch === 0).map((row) => row.file),
     );
   }
-  for (const r of late) {
-    ui.warning('Applying out of order', r.file);
+  return pending;
+}
+
+/** Stands for one exact run. An approval names it, so a changed file is not approved. */
+export function planHash(target: Target, files: readonly Migration[]): string {
+  const text = [target, ...files.map((m) => `${m.file} ${m.sha256}`)].join('\n');
+  return createHash('sha256').update(text).digest('hex').slice(0, 16);
+}
+
+function catchUpRows(rows: readonly Row[], sql: string): NewRow[] {
+  return rows
+    .filter((row) => row.state === 'edited' || row.state === 'unknown')
+    .flatMap(({ migration, applied }, index): NewRow[] => {
+      const file = migration ?? (applied && { ...applied, sql: applied.sql ?? '' });
+      // The SQL belongs to the whole set, so only its first row holds it.
+      const ranSql = index === 0 ? sql : '';
+      return file ? [{ file, method: migration ? 'update' : 'remove', ranSql }] : [];
+    });
+}
+
+async function catchUp(work: Work, rows: Row[], options: Options): Promise<void> {
+  const changed = changedProblems(rows);
+  if (changed.length === 0) {
+    return;
   }
-  const pending = new Set(rows.filter((r) => r.state === 'pending').map((r) => r.version));
-  if (pending.size === 0) {
+  ui.info('Drafts changed', changed.join('; '));
+  const typed = options.updateFile ? readFileSync(options.updateFile, 'utf8') : null;
+  const sql = await planCatchUp(work.conn, {
+    rows,
+    migrations: work.migrations,
+    side: sideOf(work.target),
+    typed,
+  });
+  console.log(
+    `\n-- Catch-up SQL for ${work.target}\n${sql || '-- Nothing: the structure is the same\n'}`,
+  );
+  if (!options.dryRun) {
+    await runRecorded(work, { rows: catchUpRows(rows, sql), sql, name: 'Catch-up SQL' });
+  }
+}
+
+/** Compares a database with a clean build of what it ran, on uat and prod. */
+async function requireNoDrift({ conn, target, migrations }: Work, when: string): Promise<void> {
+  if (target !== 'local') {
+    const history = (await readHistory(conn)) ?? [];
+    report(
+      `${target} differs from its migrations ${when}`,
+      await driftOf(conn, history, migrations),
+    );
+    ui.success('Structure matches the migrations', when);
+  }
+}
+
+async function migrateAll(work: Work, options: Options, backup?: () => Promise<unknown>) {
+  const { conn, target, migrations } = work;
+  const isEmpty = (await readHistory(conn)) === null;
+  if (isEmpty && (await tableCount(conn)) > 0) {
+    throw new Error(`${conn.database} has tables but no ${TABLE}: run dk db baseline first`);
+  }
+  const { rows } = await readRows(conn, target, migrations);
+  const pending = selectPending(rows, target, options);
+  const plan = planHash(target, pending);
+  ui.info('Plan', `${plan}: ${pending.map((m) => m.file).join(', ') || 'no new files'}`);
+  if (options.approved !== undefined && options.approved !== plan) {
+    throw new Error(`Approved was ${options.approved}, but the plan is ${plan} now`);
+  }
+  if (options.dryRun) {
+    await catchUp(work, rows, options);
+    for (const m of pending) {
+      console.log(`\n-- ${m.file}\n${m.sql}`);
+    }
+    return;
+  }
+  if (target === 'prod' && !process.stdin.isTTY && options.approved === undefined) {
+    throw new Error('Without a terminal, prod needs --approved <plan>');
+  }
+  if (pending.length === 0 && changedProblems(rows).length === 0) {
     ui.success('Nothing to apply', `${conn.database} has every migration`);
     return;
   }
-  await options.backup();
-  for (const migration of migrations.filter((m) => pending.has(m.version))) {
-    await applyOne(conn, migration);
+  await backup?.();
+  if (isEmpty) {
+    await startEmpty(work);
+  } else {
+    await requireNoDrift(work, 'before the run');
+    await prepareHistoryTable(conn);
+    await catchUp(work, rows, options);
   }
-  ui.success('Migrated', `${pending.size} applied on ${conn.database}`);
+  const covered = new Set(
+    latest((await readHistory(conn)) ?? [])
+      .filter((row) => row.method === 'baseline')
+      .map((row) => row.key),
+  );
+  for (const m of pending.filter(({ key }) => !covered.has(key))) {
+    await applyOne(work, m);
+  }
+  await requireNoDrift(work, 'after the run');
+  ui.success('Migrated', `${pending.length} new files on ${conn.database}`);
 }
 
-export async function dbMigrate(options: {
-  target?: string;
-  allowOutOfOrder?: boolean;
-}): Promise<void> {
-  ui.section('🚚 Migrate', 'apply pending migrations in order');
+export async function dbMigrate(options: Options): Promise<void> {
+  ui.section('🚚 Migrate', options.dryRun ? 'show what would run' : 'apply pending migrations');
   const target = parseTarget(options.target);
+  const migrations = loadChecked();
+  if (options.dryRun) {
+    await migrateAll({ conn: connect(target, 'user'), target, migrations }, options);
+    return;
+  }
   const conn = connect(target, 'admin');
-  const { migrations, problems } = loadChecked();
-  report('Fix the migration rules first', problems);
   await confirmWrite(target, conn, 'This applies pending migrations to');
   await withMigrateLock(conn, () =>
-    migratePending(conn, migrations, {
-      allowOutOfOrder: options.allowOutOfOrder === true,
-      backup: async () => {
-        if (target === 'prod') {
-          await createBackup(conn, target);
-        }
-      },
+    migrateAll({ conn, target, migrations }, options, async () => {
+      if (target === 'local') {
+        return;
+      }
+      if (options.backup === false) {
+        ui.warning('No dk backup', 'Only the backups of the database host can bring this back');
+        return;
+      }
+      ui.success('Backup', await createBackup(conn, target));
     }),
   );
+}
+
+/** Runs the pending migrations on a full copy, so slow statements and bad rows show up first. */
+export async function dbTrial(options: Options & { fromBackup?: string }): Promise<void> {
+  ui.section('🧪 Trial', 'the same run on a throwaway copy');
+  const target = parseTarget(options.target);
+  const migrations = loadChecked();
+  await withScratch(async (make) => {
+    let copy: Connection;
+    if (options.fromBackup) {
+      await verifyBackupFile(options.fromBackup);
+      copy = await make();
+      await replaceDatabase(copy, options.fromBackup);
+    } else {
+      const conn = connect(target, 'admin');
+      copy = await make(conn);
+      await copyDatabase(conn, copy, { rows: true, code: true });
+    }
+    const before = await countTables(copy);
+    const work = { conn: copy, target, migrations };
+    const { rows } = await readRows(copy, target, migrations);
+    const approved = planHash(target, selectPending(rows, target, options));
+    await migrateAll(work, { ...options, approved });
+    const after = await countTables(copy);
+    const changes = Object.keys({ ...before, ...after })
+      .filter((name) => name !== TABLE && before[name] !== after[name])
+      .map((name) => `${name}: ${before[name] ?? 'new'} → ${after[name] ?? 'gone'}`);
+    ui.success(
+      'Trial passed',
+      `plan ${approved}. Row counts: ${changes.join(', ') || 'unchanged'}`,
+    );
+  });
+}
+
+/** The last check before a merge: everything ran, nothing broke off and nothing differs. */
+export async function dbVerify(options: { target?: string }): Promise<void> {
+  ui.section('✅ Migration Verify', 'everything applied, and the structure is as it should be');
+  const target = parseTarget(options.target);
+  const migrations = loadChecked();
+  const conn = connect(target, 'user');
+  const { history, rows } = await readRows(conn, target, migrations);
+  if (!history) {
+    throw new Error(`No ${TABLE} table: run dk db baseline first`);
+  }
+  report(`${target} is not ready`, [
+    ...failedProblems(rows),
+    ...changedProblems(rows),
+    ...rows.filter((row) => row.state === 'pending').map((row) => `${row.file} has not run`),
+  ]);
+  report(`${target} differs from its migrations`, [
+    ...(await driftOf(conn, history, migrations)),
+    ...(await referenceProblems(conn, history, migrations)),
+  ]);
+  ui.success('Ready', `${rows.length} migrations on ${conn.database}`);
+}
+
+const SETTINGS =
+  "SELECT SUBSTRING_INDEX(VERSION(), '.', 2), @@GLOBAL.sql_mode, @@character_set_database, @@collation_database";
+
+function versionsIn(applied: Applied[] | null): string {
+  return latest(applied ?? [])
+    .map((row) => `${row.key}:${row.sha256}`)
+    .join();
+}
+
+/** Structure against the migrations, or against another database. */
+export async function dbDiff(options: { target?: string; with?: string }): Promise<void> {
+  ui.section('🔍 Diff', options.with ? 'two databases' : 'a database and its migrations');
+  const target = parseTarget(options.target);
+  const migrations = loadChecked();
+  const conn = connect(target, 'user');
+  const { history } = await readRows(conn, target, migrations);
+  if (options.with === undefined) {
+    if (!history) {
+      throw new Error(`No ${TABLE} table: run dk db baseline first`);
+    }
+    report(`${target} differs from its migrations`, [
+      ...(await driftOf(conn, history, migrations)),
+      ...(await referenceProblems(conn, history, migrations)),
+    ]);
+    ui.success('No difference', `${conn.database} is what its migrations make`);
+    return;
+  }
+  const otherTarget = parseTarget(options.with, '--with');
+  const other = connect(otherTarget, 'user');
+  if (versionsIn(history) !== versionsIn(await readHistory(other))) {
+    ui.warning(
+      'Not the same versions',
+      'Differences can come from migrations that one of them lacks',
+    );
+  }
+  const [mine, theirs] = await Promise.all([mysqlRows(conn, SETTINGS), mysqlRows(other, SETTINGS)]);
+  const names = ['MySQL version', 'sql_mode', 'character set', 'collation'];
+  report(`${target} and ${otherTarget} differ`, [
+    ...names
+      .filter((_, i) => mine[0]?.[i] !== theirs[0]?.[i])
+      .map((name) => {
+        const at = names.indexOf(name);
+        return `${name}: ${target} has ${mine[0]?.[at]}, ${otherTarget} has ${theirs[0]?.[at]}`;
+      }),
+    ...structureDifferences(await readStructure(conn), await readStructure(other)),
+  ]);
+  ui.success('No difference', `${target} and ${otherTarget} have the same structure`);
+}
+
+/** Empties local and builds it again from the files. */
+export async function dbReset(): Promise<void> {
+  ui.section('♻️ Reset', 'local, from the files');
+  const conn = connect('local', 'admin');
+  const migrations = loadChecked();
+  await confirmWrite('local', conn, 'This empties');
+  await withMigrateLock(conn, async () => {
+    await dropAllObjects(conn);
+    await migrateAll({ conn, target: 'local', migrations }, {});
+  });
+}
+
+/** A clean build for tests and `prisma db pull`: the final structure, in the order prod runs it. */
+export async function dbBuild(options: { target?: string }): Promise<void> {
+  ui.section('🏗️ Clean Build', 'every migration in an empty local database');
+  const conn = connect('local', 'admin');
+  const migrations = loadChecked();
+  await confirmWrite('local', conn, 'This builds');
+  if ((await tableCount(conn)) > 0) {
+    throw new Error(`${conn.database} is not empty`);
+  }
+  await buildFrom(conn, migrations, sideOf(parseTarget(options.target ?? 'prod')));
+  ui.success('Built', `${migrations.length} migrations in ${conn.database}`);
 }
 
 type Mask = Record<string, Record<string, string>>;
@@ -262,7 +480,8 @@ async function copyRows(from: Connection, to: Connection): Promise<void> {
     '--hex-blob',
     '--no-tablespaces',
     '--set-gtid-purged=OFF',
-    `--ignore-table=${from.database}.${TABLE}`,
+    // The history comes along, and an older one has fewer columns.
+    '--complete-insert',
     from.database,
   ];
   const spinner = ui.createSpinner(`Copying rows from ${from.database}...`);
@@ -297,19 +516,24 @@ export async function dbClone(source: string): Promise<void> {
   const to = connect('local', 'admin');
   await confirmWrite('local', to, 'This replaces');
   await refuseSameDatabase(from, to);
-  const { migrations, problems } = loadChecked();
-  report('Fix the migration rules first', problems);
-  const applied = await readApplied(from);
-  if (!applied) {
+  const migrations = loadChecked();
+  const history = await readHistory(from);
+  if (!history) {
     throw new Error(`uat has no ${TABLE}: baseline it first`);
   }
-  report('uat and the files disagree', driftProblems(compare(migrations, applied)));
-  const versions = new Set(applied.map((a) => a.version));
+  report(
+    'uat has a failed migration',
+    failedProblems((await readRows(from, 'uat', migrations)).rows),
+  );
   await withMigrateLock(to, async () => {
     await dropAllObjects(to);
-    await buildFresh(to, migrations, (version) => versions.has(version));
-    await emptyTables(to);
     try {
+      // What uat really ran, not the files here: drafts may have changed since.
+      if (!(await replay(to, history, migrations))) {
+        throw new Error('An old version of a draft on uat is in neither its history nor git');
+      }
+      await prepareHistoryTable(to);
+      await emptyTables(to);
       await copyRows(from, to);
       await applyMask(to);
     } catch (error) {
@@ -318,5 +542,7 @@ export async function dbClone(source: string): Promise<void> {
       throw error;
     }
   });
-  ui.success('Cloned', `${to.database} now has uat's data at the same ${versions.size} versions`);
+  const { rows } = await readRows(to, 'local', migrations);
+  printRows(rows);
+  ui.success('Cloned', `${to.database} has uat's data. Run dk db migrate for your own changes`);
 }

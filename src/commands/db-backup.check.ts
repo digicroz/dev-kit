@@ -1,7 +1,8 @@
 // Run: npx tsx src/commands/db-backup.check.ts
 import assert from 'node:assert';
 
-import { countTuples, splitLines } from './db-backup.js';
+import { countTuples } from './db-backup.js';
+import { splitLines } from './db-client.js';
 
 assert.equal(countTuples("(1,'a'),(2,'b');"), 2);
 assert.equal(countTuples("(1,'),(x'),(2,'it\\'s (y)');"), 2);

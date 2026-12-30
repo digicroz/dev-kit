@@ -1,11 +1,7 @@
-import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { hostname, userInfo } from 'node:os';
-import { dirname, join } from 'node:path';
 
 import chalk from 'chalk';
 
-import { readConfig } from '../utils/config.js';
 import { ui } from '../utils/ui-helpers.js';
 import {
   confirmWrite,
@@ -15,419 +11,391 @@ import {
   parseTarget,
   sqlString,
   type Connection,
+  type Target,
 } from './db-client.js';
+import {
+  hashSql,
+  keyOf,
+  loadChecked,
+  nameOf,
+  parseVersion,
+  paths,
+  type Migration,
+  type Side,
+} from './db-files.js';
+import { TABLE } from './db-structure.js';
 
-export type Migration = { version: number; file: string; sha256: string; sql: string };
-type Applied = {
-  version: number;
-  file: string;
-  sha256: string;
-  method: string;
+/**
+ * `start` is written before a file runs, so a run that broke off is seen. `update` is a draft that
+ * changed after it ran here, `skip` a file for the other side, `remove` a draft that was taken away.
+ */
+const METHODS = ['baseline', 'record', 'migrate', 'start', 'update', 'skip', 'remove'] as const;
+export type Method = (typeof METHODS)[number];
+type File = Pick<Migration, 'version' | 'patch' | 'file' | 'sha256' | 'sql'>;
+export type Applied = Omit<File, 'sql'> & {
+  key: number;
+  method: Method;
   by: string;
   at: string;
+  /** The file as it was then. Null in a table written by an older dk. */
+  sql: string | null;
+  /** The catch-up SQL that ran instead of the file. */
+  ranSql: string | null;
 };
-type State = 'applied' | 'pending' | 'edited' | 'unknown';
-type Row = { version: number; file: string; state: State; applied?: Applied };
+export type State = 'applied' | 'skipped' | 'pending' | 'edited' | 'unknown' | 'failed';
+export type Row = {
+  key: number;
+  name: string;
+  file: string;
+  state: State;
+  migration?: Migration;
+  applied?: Applied;
+};
 
-const FILE_NAME = /^v(\d+)_[a-z0-9_]+\.sql$/;
-export const TABLE = '_schema_migrations';
-const MAIN = 'origin/main';
-const LOCK_HEADER =
-  '# dk db lock: sha256 of each migration (LF line endings). Written by `dk db lock`; never edit by hand.';
-
-/** Hash with LF endings, so a Windows checkout and CI agree on the same file. */
-export function hashSql(text: string): string {
-  return createHash('sha256')
-    .update(text.replace(/^\uFEFF/, '').replaceAll('\r\n', '\n'))
-    .digest('hex');
+export function sideOf(target: Target): Side {
+  return target === 'prod' ? 'prod' : 'uat';
 }
 
-export function paths(): { dir: string; lock: string } {
-  const db = readConfig()?.database;
-  const dir = db?.migrationsDir;
-  if (!dir) {
-    throw new Error('dk.config.json needs database.migrationsDir');
+async function columnsOf(conn: Connection): Promise<Set<string>> {
+  const rows = await mysqlRows(
+    conn,
+    `SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = '${TABLE}'`,
+  );
+  return new Set(rows.map(([name = '']) => name));
+}
+
+function toMethod(value: string | undefined): Method {
+  const method = METHODS.find((name) => name === value);
+  if (!method) {
+    throw new Error(`${TABLE} has the unknown method ${value}: update dk`);
   }
-  return { dir, lock: db.lockFile ?? join(dirname(dir), 'migrations.lock') };
+  return method;
 }
 
-function versionOf(file: string): number {
-  return Number(FILE_NAME.exec(file)?.[1]);
+function fromHex(value: string): string | null {
+  return value === '-' ? null : Buffer.from(value, 'hex').toString('utf8');
 }
 
-function readMigrations(dir: string): Migration[] {
-  const files = readdirSync(dir).filter((file) => file.endsWith('.sql'));
-  const bad = files.filter((file) => !FILE_NAME.test(file));
-  if (bad.length > 0) {
-    throw new Error(`Migration names must look like v8_add_coupons.sql: ${bad.join(', ')}`);
-  }
-  // Ordered by number, never by name, so v10 comes after v9.
-  const sorted: Migration[] = [];
-  for (const file of files) {
-    const sql = readFileSync(join(dir, file), 'utf8');
-    const migration = { version: versionOf(file), file, sha256: hashSql(sql), sql };
-    const at = sorted.findIndex((m) => m.version > migration.version);
-    sorted.splice(at === -1 ? sorted.length : at, 0, migration);
-  }
-  return sorted;
-}
-
-export function parseLock(text: string): Map<string, string> {
-  const entries = text
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line !== '' && !line.startsWith('#'))
-    .map((line) => line.split(/\s+/));
-  return new Map(entries.map(([file = '', sha = '']) => [file, sha]));
-}
-
-function lockText(migrations: Migration[]): string {
-  return [LOCK_HEADER, ...migrations.map((m) => `${m.file} ${m.sha256}`), ''].join('\n');
-}
-
-/** Files on origin/main are frozen; their hashes there are the reference, lock or no lock. */
-function frozenOnMain(dir: string): Map<string, string> | null {
-  if (git(['rev-parse', '--verify', '--quiet', MAIN]).trim() === '') {
+/** Every row in the order it was written, or null without a history table. */
+export async function readHistory(conn: Connection): Promise<Applied[] | null> {
+  const columns = await columnsOf(conn);
+  if (columns.size === 0) {
     return null;
   }
-  const listed = git(['ls-tree', '--name-only', `${MAIN}:${dir.replaceAll('\\', '/')}`]);
-  const files = listed.split('\n').filter((file) => FILE_NAME.test(file));
-  return new Map(
-    files.map((file) => [
+  const isOld = !columns.has('revision');
+  const rows = await mysqlRows(
+    conn,
+    `SELECT version, ${isOld ? '0' : 'patch'}, file_name, sha256, method, applied_by, applied_at,
+      ${isOld ? "'-', '-'" : "COALESCE(HEX(sql_text), '-'), COALESCE(HEX(ran_sql), '-')"}
+      FROM ${TABLE} ORDER BY ${isOld ? 'version' : 'run_order'}`,
+  );
+  return rows.map(
+    ([version, patch, file = '', sha256 = '', method, by = '', at = '', sql = '-', ran = '-']) => ({
+      version: Number(version),
+      patch: Number(patch),
+      key: keyOf(Number(version), Number(patch)),
       file,
-      hashSql(git(['show', `${MAIN}:${dir.replaceAll('\\', '/')}/${file}`])),
-    ]),
+      sha256,
+      method: toMethod(method),
+      by,
+      at,
+      sql: fromHex(sql),
+      ranSql: fromHex(ran),
+    }),
   );
 }
 
-function stripSqlNoise(sql: string): string {
-  return sql
-    .replaceAll(/'(?:[^'\\]|\\.)*'/g, "''")
-    .replaceAll(/--[^\n]*/g, '')
-    .replaceAll(/\/\*[\s\S]*?\*\//g, '');
+/** The newest row of each version, without the drafts that were taken away. */
+export function latest(history: readonly Applied[]): Applied[] {
+  const byKey = new Map(history.map((row) => [row.key, row]));
+  return [...byKey.values()]
+    .filter((row) => row.method !== 'remove')
+    .toSorted((a, b) => a.key - b.key);
 }
 
-/** Statements that lose data or break running code: DROP, RENAME, TRUNCATE, ALTER to NOT NULL without a default. */
-export function destructiveStatements(sql: string): string[] {
-  return stripSqlNoise(sql)
-    .split(';')
-    .map((statement) => statement.replaceAll(/\s+/g, ' ').trim())
-    .filter((statement) => {
-      const upper = statement.toUpperCase();
-      const notNullWithoutDefault =
-        upper.startsWith('ALTER TABLE') && /\bNOT NULL\b/.test(upper) && !/\bDEFAULT\b/.test(upper);
-      return /\b(DROP|RENAME|TRUNCATE)\b/.test(upper) || notNullWithoutDefault;
-    });
-}
-
-function ruleProblems(
-  migrations: Migration[],
-  lock: Map<string, string>,
-  frozen: Map<string, string> | null,
-) {
-  const problems: string[] = [];
-  const versions = migrations.map((m) => m.version);
-  const duplicates = versions.filter((v, i) => versions.indexOf(v) !== i);
-  problems.push(...[...new Set(duplicates)].map((v) => `v${v} is used by more than one file`));
-  for (const m of migrations) {
-    const locked = lock.get(m.file);
-    if (locked === undefined) {
-      problems.push(`${m.file} is not in the lock: run dk db lock`);
-    } else if (locked !== m.sha256) {
-      problems.push(
-        `${m.file} differs from its lock hash: run dk db lock (or undo the edit if it is on main)`,
-      );
-    }
-    const onMain = frozen?.get(m.file);
-    if (onMain !== undefined && onMain !== m.sha256) {
-      problems.push(`${m.file} is on main and frozen: put the fix in a new migration`);
-    }
-    if (
-      onMain === undefined &&
-      destructiveStatements(m.sql).length > 0 &&
-      !/^-- destructive: \S/m.test(m.sql)
-    ) {
-      problems.push(`${m.file} has a destructive statement: add a line "-- destructive: <reason>"`);
-    }
+function stateOf(m: Migration, row: Applied | undefined, side: Side): State {
+  const isForHere = m.only === null || m.only === side;
+  if (row?.method === 'start') {
+    return 'failed';
   }
-  const files = new Set(migrations.map((m) => m.file));
-  problems.push(
-    ...[...lock.keys()].filter((f) => !files.has(f)).map((f) => `${f} is in the lock but missing`),
-  );
-  problems.push(
-    ...[...(frozen?.keys() ?? [])]
-      .filter((f) => !files.has(f))
-      .map((f) => `${f} is on main and was deleted`),
-  );
-  return problems;
-}
-
-export function report(title: string, problems: string[]): void {
-  if (problems.length > 0) {
-    throw new Error(`${title}\n  ${problems.join('\n  ')}`);
+  if (row === undefined || (row.method === 'skip' && isForHere)) {
+    return 'pending';
   }
-}
-
-export function loadChecked(): { migrations: Migration[]; problems: string[] } {
-  const { dir, lock } = paths();
-  const migrations = readMigrations(dir);
-  const lockMap = parseLock(existsSync(lock) ? readFileSync(lock, 'utf8') : '');
-  const frozen = frozenOnMain(dir);
-  if (!frozen) {
-    ui.warning(`${MAIN} not found`, 'Frozen-file check skipped: run git fetch');
+  if (row.method === 'skip') {
+    return 'skipped';
   }
-  return { migrations, problems: ruleProblems(migrations, lockMap, frozen) };
+  return isForHere && row.sha256 === m.sha256 && row.file === m.file ? 'applied' : 'edited';
 }
 
-async function hasTable(conn: Connection): Promise<boolean> {
-  const rows = await mysqlRows(
-    conn,
-    `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '${TABLE}'`,
+export function compare(migrations: Migration[], applied: Applied[], side: Side): Row[] {
+  const byKey = new Map(applied.map((row) => [row.key, row]));
+  const known = new Set(migrations.map((m) => m.key));
+  return [
+    ...migrations.map((m): Row => {
+      const row = byKey.get(m.key);
+      return {
+        key: m.key,
+        name: nameOf(m),
+        file: m.file,
+        state: stateOf(m, row, side),
+        migration: m,
+        ...(row ? { applied: row } : {}),
+      };
+    }),
+    ...applied
+      .filter((row) => !known.has(row.key))
+      .map((row): Row => ({
+        key: row.key,
+        name: nameOf(row),
+        file: row.file,
+        state: row.method === 'start' ? 'failed' : 'unknown',
+        applied: row,
+      })),
+  ].toSorted((a, b) => a.key - b.key);
+}
+
+/** The last version that ran here, patches included. */
+export function highestKey(rows: readonly Row[]): number {
+  return Math.max(
+    0,
+    ...rows.filter((row) => row.applied && row.state !== 'pending').map((r) => r.key),
   );
-  return rows[0]?.[0] === '1';
 }
 
-export async function readApplied(conn: Connection): Promise<Applied[] | null> {
-  if (!(await hasTable(conn))) {
-    return null;
-  }
-  const rows = await mysqlRows(
-    conn,
-    `SELECT version, file_name, sha256, method, applied_by, applied_at FROM ${TABLE} ORDER BY version`,
-  );
-  return rows.map(([version = '', file = '', sha256 = '', method = '', by = '', at = '']) => ({
-    version: Number(version),
-    file,
-    sha256,
-    method,
-    by,
-    at,
-  }));
-}
-
-export function compare(migrations: Migration[], applied: Applied[]): Row[] {
-  const byVersion = new Map(applied.map((a) => [a.version, a]));
-  const rows: Row[] = migrations.map((m) => {
-    const row = byVersion.get(m.version);
-    if (!row) {
-      return { version: m.version, file: m.file, state: 'pending' };
-    }
-    const state: State = row.sha256 === m.sha256 && row.file === m.file ? 'applied' : 'edited';
-    return { version: m.version, file: m.file, state, applied: row };
-  });
-  const known = new Set(migrations.map((m) => m.version));
-  const unknown = applied.filter((a) => !known.has(a.version));
-  rows.push(
-    ...unknown.map((a): Row => ({
-      version: a.version,
-      file: a.file,
-      state: 'unknown',
-      applied: a,
-    })),
-  );
-  return rows;
-}
-
-/** Pending files below the highest applied version: a hotfix or a branch that merged late. */
+/** Pending files below the last applied one. A patch is late on uat and local on purpose. */
 export function outOfOrder(rows: Row[]): Row[] {
-  const highest = Math.max(0, ...rows.filter((r) => r.applied).map((r) => r.version));
-  return rows.filter((r) => r.state === 'pending' && r.version < highest);
+  const highest = highestKey(rows);
+  return rows.filter((row) => row.state === 'pending' && row.key < highest);
 }
 
 function whoRuns(): string {
   const name = git(['config', 'user.name']).trim() || userInfo().username;
-  return `${name} on ${hostname()}`;
+  return `${process.env['DK_RUN_BY'] ?? name} on ${hostname()}`;
 }
 
-export async function insertRows(
-  conn: Connection,
-  migrations: Migration[],
-  method: 'baseline' | 'record' | 'migrate',
-) {
-  const values = migrations.map(
-    (m) =>
-      `(${m.version}, ${sqlString(m.file)}, '${m.sha256}', '${method}', ${sqlString(whoRuns())}, CURRENT_USER())`,
-  );
-  await mysqlRows(
-    conn,
-    `INSERT INTO ${TABLE} (version, file_name, sha256, method, applied_by, db_user) VALUES ${values.join(', ')}`,
-  );
+function sqlText(value: string | null | undefined): string {
+  if (value === null || value === undefined) {
+    return 'NULL';
+  }
+  return value === '' ? "''" : `CONVERT(0x${Buffer.from(value).toString('hex')} USING utf8mb4)`;
+}
+
+export type NewRow = { file: File; method: Method; ranSql?: string };
+
+export async function insertRows(conn: Connection, rows: readonly NewRow[]): Promise<void> {
+  if (rows.length === 0) {
+    return;
+  }
+  const statements = rows.map(({ file, method, ranSql }) => {
+    const values = [
+      file.version,
+      file.patch,
+      'COALESCE(MAX(revision), 0) + 1',
+      sqlString(file.file),
+      sqlString(file.sha256),
+      sqlString(method),
+      sqlString(whoRuns()),
+      'CURRENT_USER()',
+      sqlText(file.sql),
+      sqlText(ranSql),
+    ];
+    return (
+      `INSERT INTO ${TABLE} (version, patch, revision, file_name, sha256, method, applied_by, db_user, sql_text, ran_sql) ` +
+      `SELECT ${values.join(', ')} FROM ${TABLE} WHERE version = ${file.version} AND patch = ${file.patch}`
+    );
+  });
+  // One transaction: a run is recorded completely or not at all.
+  await mysqlRows(conn, `START TRANSACTION;\n${statements.join(';\n')};\nCOMMIT;\n`);
 }
 
 const CREATE_TABLE = `CREATE TABLE IF NOT EXISTS ${TABLE} (
   version INT UNSIGNED NOT NULL,
+  patch INT UNSIGNED NOT NULL DEFAULT 0,
+  revision INT UNSIGNED NOT NULL DEFAULT 1,
+  run_order INT UNSIGNED NOT NULL AUTO_INCREMENT,
   file_name VARCHAR(255) NOT NULL,
   sha256 CHAR(64) NOT NULL,
-  method ENUM('baseline', 'record', 'migrate') NOT NULL,
+  method VARCHAR(10) NOT NULL,
   applied_by VARCHAR(255) NOT NULL,
   db_user VARCHAR(255) NOT NULL,
   applied_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-  PRIMARY KEY (version)
+  sql_text MEDIUMTEXT NULL,
+  ran_sql MEDIUMTEXT NULL,
+  PRIMARY KEY (version, patch, revision),
+  UNIQUE KEY unique_run_order (run_order)
 )`;
+/** From the table of dk 1.0.13, which had one row for each version. */
+const UPGRADE_TABLE = `ALTER TABLE ${TABLE}
+  ADD COLUMN patch INT UNSIGNED NOT NULL DEFAULT 0 AFTER version,
+  ADD COLUMN revision INT UNSIGNED NOT NULL DEFAULT 1 AFTER patch,
+  ADD COLUMN run_order INT UNSIGNED NOT NULL AUTO_INCREMENT AFTER revision,
+  MODIFY COLUMN method VARCHAR(10) NOT NULL,
+  ADD COLUMN sql_text MEDIUMTEXT NULL,
+  ADD COLUMN ran_sql MEDIUMTEXT NULL,
+  DROP PRIMARY KEY,
+  ADD PRIMARY KEY (version, patch, revision),
+  ADD UNIQUE KEY unique_run_order (run_order)`;
 const APPEND_ONLY = ['UPDATE', 'DELETE'].map(
   (event) =>
     `CREATE TRIGGER IF NOT EXISTS ${TABLE}_no_${event.toLowerCase()} BEFORE ${event} ON ${TABLE} ` +
     `FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${TABLE} is append-only'`,
 );
 
-export async function createMigrationsTable(conn: Connection): Promise<void> {
-  await mysqlRows(conn, [CREATE_TABLE, ...APPEND_ONLY].join(';\n'));
+/** Makes the history table, or brings an older one up to date. */
+export async function prepareHistoryTable(conn: Connection): Promise<void> {
+  const columns = await columnsOf(conn);
+  if (columns.has('revision')) {
+    return;
+  }
+  // One at a time: in a query with several statements, MySQL keeps the `;` as part of the trigger.
+  for (const sql of [columns.size === 0 ? CREATE_TABLE : UPGRADE_TABLE, ...APPEND_ONLY]) {
+    await mysqlRows(conn, sql);
+  }
+}
+
+/** The text of a file as it ran. An older table lacks it, so it is looked up in git by its hash. */
+export function oldSql(row: Applied, migrations: readonly Migration[]): string | null {
+  const same = migrations.find((m) => m.sha256 === row.sha256);
+  if (row.sql !== null || same) {
+    return row.sql ?? same?.sql ?? null;
+  }
+  const path = `./${paths().dir.replaceAll('\\', '/')}/${row.file}`;
+  for (const commit of git(['log', '--all', '--format=%H', '--', path]).split('\n')) {
+    const sql = commit === '' ? '' : git(['show', `${commit}:${path}`]);
+    if (sql !== '' && hashSql(sql) === row.sha256) {
+      return sql;
+    }
+  }
+  return null;
 }
 
 const STATE_COLOR: Record<State, (text: string) => string> = {
   applied: chalk.green,
+  skipped: chalk.gray,
   pending: chalk.yellow,
-  edited: chalk.red,
-  unknown: chalk.red,
+  edited: chalk.yellow,
+  unknown: chalk.yellow,
+  failed: chalk.red,
 };
 
-function printRows(rows: Row[]): void {
+export function printRows(rows: Row[]): void {
   ui.table(
-    rows.map((r) => ({
-      key: `v${r.version}`,
-      value: `${STATE_COLOR[r.state](r.state.padEnd(8))} ${r.file}${
-        r.applied ? chalk.gray(`  ${r.applied.method} ${r.applied.at} by ${r.applied.by}`) : ''
+    rows.map(({ name, state, file, applied }) => ({
+      key: name,
+      value: `${STATE_COLOR[state](state.padEnd(8))} ${file}${
+        applied ? chalk.gray(`  ${applied.method} ${applied.at} by ${applied.by}`) : ''
       }`,
     })),
   );
 }
 
-async function readState(target: string | undefined) {
-  const conn = connect(parseTarget(target), 'user');
-  const { migrations } = loadChecked();
-  const applied = await readApplied(conn);
-  return { conn, migrations, applied, rows: compare(migrations, applied ?? []) };
+export async function readRows(conn: Connection, target: Target, migrations: Migration[]) {
+  const history = await readHistory(conn);
+  return { history, rows: compare(migrations, latest(history ?? []), sideOf(target)) };
 }
 
-export function driftProblems(rows: Row[]): string[] {
+export function failedProblems(rows: Row[]): string[] {
   return rows
-    .filter((r) => r.state === 'edited' || r.state === 'unknown')
-    .map((r) =>
-      r.state === 'edited'
-        ? `v${r.version} ${r.file}: the file changed after it was applied`
-        : `v${r.version} ${r.file}: applied, but no such file here`,
+    .filter((row) => row.state === 'failed')
+    .map(
+      (row) =>
+        `${row.name} broke off, so half of it may be there. Finish or undo it by hand, then run ` +
+        `dk db record ${row.name}, with --undone if nothing of it is left`,
     );
 }
 
-export async function dbCheck(options: { remote?: boolean; target?: string }): Promise<void> {
-  ui.section('🧾 Migration Check', 'lock, frozen files, numbering, destructive markers');
-  const { migrations, problems } = loadChecked();
-  report('Migration rules failed', problems);
-  ui.success('Rules pass', `${migrations.length} migrations`);
-  if (!options.remote) {
-    return;
-  }
-  const { rows } = await readState(options.target ?? 'uat');
-  report('Remote check failed', [
-    ...driftProblems(rows),
-    ...outOfOrder(rows).map(
-      (r) => `${r.file}: its number is not above the highest applied version; renumber it`,
-    ),
-  ]);
-  ui.success(
-    'Remote matches',
-    'no applied file changed, every new number is above the applied ones',
-  );
+export function changedProblems(rows: Row[]): string[] {
+  return rows
+    .filter((row) => row.state === 'edited' || row.state === 'unknown')
+    .map((row) =>
+      row.state === 'edited'
+        ? `${row.name} ${row.file}: the file changed after it was applied`
+        : `${row.name} ${row.file}: applied, but no such file here`,
+    );
 }
 
-export function dbLock(): void {
-  ui.section('🔒 Migration Lock', 'hash every migration file');
-  const { dir, lock } = paths();
-  const migrations = readMigrations(dir);
-  const frozen = frozenOnMain(dir);
-  const changed = migrations.filter((m) => {
-    const onMain = frozen?.get(m.file);
-    return onMain !== undefined && onMain !== m.sha256;
-  });
-  report(
-    'Frozen files changed: undo the edit and put the fix in a new migration',
-    changed.map((m) => m.file),
-  );
-  const text = lockText(migrations);
-  const before = existsSync(lock) ? readFileSync(lock, 'utf8') : '';
-  if (before.replaceAll('\r\n', '\n') === text) {
-    ui.success('Lock is up to date', lock);
-    return;
-  }
-  writeFileSync(lock, text);
-  ui.success('Lock written', `${lock}: ${migrations.length} migrations`);
+export function dbCheck(): void {
+  ui.section('🧾 Migration Check', 'lock, frozen files, numbering, content');
+  ui.success('Rules pass', `${loadChecked().length} migrations`);
 }
 
 export async function dbBaseline(options: { upTo?: string; target?: string }): Promise<void> {
   ui.section('📌 Migration Baseline', `record v1..${options.upTo ?? '?'} as already applied`);
-  const upTo = Number(options.upTo?.replace(/^v/, ''));
-  if (!Number.isInteger(upTo) || upTo < 1) {
-    throw new Error('--up-to needs a version, for example --up-to v6');
-  }
+  const upTo = parseVersion(options.upTo ?? '');
   const target = parseTarget(options.target);
   const conn = connect(target, 'admin');
-  const { migrations, problems } = loadChecked();
-  report('Fix the migration rules first', problems);
-  const covered = migrations.filter((m) => m.version <= upTo);
-  if (!covered.some((m) => m.version === upTo)) {
-    throw new Error(`There is no migration v${upTo}`);
+  const migrations = loadChecked();
+  const covered = migrations.filter((m) => m.key <= keyOf(upTo.version, upTo.patch));
+  if (covered.at(-1)?.key !== keyOf(upTo.version, upTo.patch)) {
+    throw new Error(`There is no migration ${nameOf(upTo)}`);
   }
   await confirmWrite(
     target,
     conn,
-    `This records v1..v${upTo} as applied, without running them, in`,
+    `This records v1..${nameOf(upTo)} as applied, without running them, in`,
   );
-  if ((await readApplied(conn))?.length) {
+  if ((await readHistory(conn))?.length) {
     throw new Error(
       `${TABLE} already has rows on ${conn.database}: baseline runs once per database`,
     );
   }
-  await createMigrationsTable(conn);
-  await insertRows(conn, covered, 'baseline');
+  await prepareHistoryTable(conn);
+  await insertRows(
+    conn,
+    covered.map((file) => ({ file, method: 'baseline' })),
+  );
   ui.success('Baseline written', `${covered.length} migrations recorded on ${conn.database}`);
 }
 
-export async function dbRecord(version: string, options: { target?: string }): Promise<void> {
-  ui.section('✍️ Migration Record', `${version}: run by hand, now recorded`);
+export async function dbRecord(
+  version: string,
+  options: { target?: string; undone?: boolean },
+): Promise<void> {
+  ui.section('✍️ Migration Record', `${version}: finished or undone by hand, now recorded`);
   const target = parseTarget(options.target);
   const conn = connect(target, 'admin');
-  const { migrations, problems } = loadChecked();
-  report('Fix the migration rules first', problems);
-  const migration = migrations.find((m) => m.version === Number(version.replace(/^v/, '')));
-  if (!migration) {
-    throw new Error(`There is no migration ${version}`);
-  }
-  await confirmWrite(target, conn, `This records ${migration.file} as applied in`);
-  const applied = await readApplied(conn);
-  if (!applied) {
+  const migrations = loadChecked();
+  const name = nameOf(parseVersion(version));
+  const { history, rows } = await readRows(conn, target, migrations);
+  if (!history) {
     throw new Error(`${conn.database} has no ${TABLE}: run dk db baseline first`);
   }
-  if (applied.some((a) => a.version === migration.version)) {
-    throw new Error(`${migration.file} is already recorded on ${conn.database}`);
+  const row = rows.find((r) => r.name === name);
+  if (row?.state !== 'failed' && (row?.state !== 'pending' || options.undone)) {
+    throw new Error(`${name} is ${row?.state ?? 'not a migration here'} on ${conn.database}`);
   }
-  await insertRows(conn, [migration], 'record');
-  ui.success('Recorded', `${migration.file} on ${conn.database}`);
+  const { migration, applied } = row;
+  const file = options.undone ? applied : (migration ?? applied);
+  if (!file) {
+    throw new Error(`There is no migration ${name}`);
+  }
+  if (target === 'prod' && applied && file.sha256 !== applied.sha256) {
+    throw new Error(`${name} is frozen: record the version that ran`);
+  }
+  await confirmWrite(
+    target,
+    conn,
+    `This records ${name} as ${options.undone ? 'undone' : 'applied'} in`,
+  );
+  await prepareHistoryTable(conn);
+  await insertRows(conn, [
+    { file: { ...file, sql: file.sql ?? '' }, method: options.undone ? 'remove' : 'record' },
+  ]);
+  ui.success('Recorded', `${name} on ${conn.database}`);
 }
 
 export async function dbMigrationStatus(options: { target?: string }): Promise<void> {
   ui.section('🗃️ Migration Status', 'files compared with the database');
-  const { conn, rows, applied } = await readState(options.target);
+  const target = parseTarget(options.target);
+  const conn = connect(target, 'user');
+  const { history, rows } = await readRows(conn, target, loadChecked());
   const [version] = (await mysqlRows(conn, 'SELECT VERSION()'))[0] ?? [];
   ui.info('Server', `MySQL ${version ?? '?'}`);
-  if (!applied) {
+  if (!history) {
     ui.warning(`No ${TABLE} table`, 'Every file shows as pending until dk db baseline runs');
   }
   printRows(rows);
-  for (const r of outOfOrder(rows)) {
-    ui.warning(
-      `v${r.version} is pending below an applied version`,
-      'migrate needs --allow-out-of-order',
-    );
+  for (const problem of failedProblems(rows)) {
+    ui.warning('Failed', problem);
   }
-}
-
-export async function dbVerify(options: { target?: string }): Promise<void> {
-  ui.section('✅ Migration Verify', 'fails on edited or unknown versions');
-  const { rows, applied } = await readState(options.target);
-  if (!applied) {
-    throw new Error(`No ${TABLE} table: run dk db baseline first`);
-  }
-  report('Database and files disagree', driftProblems(rows));
-  const pending = rows.filter((r) => r.state === 'pending').length;
-  ui.success('Database matches the files', `${applied.length} applied, ${pending} pending`);
 }

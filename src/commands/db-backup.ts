@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   createReadStream,
   createWriteStream,
@@ -12,11 +12,8 @@ import {
 } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { StringDecoder } from 'node:string_decoder';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { createGunzip, createGzip } from 'node:zlib';
 
-import { readConfig } from '../utils/config.js';
 import { errorMessage } from '../utils/errors.js';
 import { ui } from '../utils/ui-helpers.js';
 import {
@@ -28,13 +25,16 @@ import {
   parseTarget,
   quoteName,
   runChild,
+  splitLines,
   sqlString,
   targetEnv,
+  toSqlText,
   type Connection,
   type Target,
 } from './db-client.js';
+import { withScratch } from './db-scratch.js';
 
-type TableCounts = Record<string, number>;
+export type TableCounts = Record<string, number>;
 type Manifest = {
   file: string;
   database: string;
@@ -48,9 +48,8 @@ type Manifest = {
 
 const INSERT_LINE = /^INSERT INTO `((?:[^`]|``)+)` VALUES /;
 const CREATE_LINE = /^CREATE TABLE `((?:[^`]|``)+)` \(/;
-const DEFINER = /DEFINER=`(?:[^`]|``)*`@`(?:[^`]|``)*`/g;
 
-async function countTables(conn: Connection): Promise<TableCounts> {
+export async function countTables(conn: Connection): Promise<TableCounts> {
   const tables = await mysqlRows(
     conn,
     "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
@@ -88,27 +87,6 @@ export function countTuples(values: string): number {
     }
   }
   return count;
-}
-
-/** Lines of a stream; splits only each new chunk, so 1 MB INSERT lines stay linear. */
-export async function* splitLines(source: AsyncIterable<Buffer>): AsyncGenerator<string> {
-  const decoder = new StringDecoder('utf8');
-  let rest = '';
-  for await (const chunk of source) {
-    const parts = decoder.write(chunk).split('\n');
-    const last = parts.pop() ?? '';
-    if (parts.length === 0) {
-      rest += last;
-      continue;
-    }
-    yield rest + (parts[0] ?? '');
-    yield* parts.slice(1);
-    rest = last;
-  }
-  rest += decoder.end();
-  if (rest !== '') {
-    yield rest;
-  }
 }
 
 /** Reads the whole file once: gzip integrity, sha256, row counts per table, and the end marker. */
@@ -247,7 +225,7 @@ function readManifest(file: string): Manifest {
   return manifest;
 }
 
-async function verifyBackupFile(file: string): Promise<Manifest> {
+export async function verifyBackupFile(file: string): Promise<Manifest> {
   if (!existsSync(file)) {
     throw new Error(`${file} not found`);
   }
@@ -271,13 +249,6 @@ async function verifyBackupFile(file: string): Promise<Manifest> {
   return manifest;
 }
 
-/** Drops definers: the project admin user may not create objects owned by another user. */
-async function* toSqlText(lines: AsyncIterable<string>): AsyncGenerator<string> {
-  for await (const line of lines) {
-    yield `${line.startsWith('INSERT INTO ') ? line : line.replace(DEFINER, '')}\n`;
-  }
-}
-
 /** Empties a database: every view and table goes, foreign keys or not. */
 export async function dropAllObjects(conn: Connection): Promise<void> {
   const objects = await mysqlRows(
@@ -296,7 +267,7 @@ export async function dropAllObjects(conn: Connection): Promise<void> {
   await mysqlRows(conn, drops.join('; '));
 }
 
-async function replaceDatabase(conn: Connection, file: string): Promise<void> {
+export async function replaceDatabase(conn: Connection, file: string): Promise<void> {
   await dropAllObjects(conn);
   const spinner = ui.createSpinner(`Loading ${basename(file)} into ${conn.database}...`);
   spinner.start();
@@ -320,40 +291,6 @@ async function checkRestored(conn: Connection, manifest: Manifest): Promise<void
   );
 }
 
-async function withThrowawayMysql(use: (conn: Connection) => Promise<void>): Promise<void> {
-  const version = readConfig()?.database?.mysqlVersion ?? '8.4';
-  const name = `dk-restore-check-${randomBytes(4).toString('hex')}`;
-  const password = randomBytes(16).toString('hex');
-  // MYSQL_ROOT_PASSWORD is passed by name, so the value never shows on a command line.
-  const env = { ...process.env, MYSQL_ROOT_PASSWORD: password };
-  const runArgs = ['run', '-d', '--rm', '--name', name, '-e', 'MYSQL_ROOT_PASSWORD'];
-  runArgs.push('-e', 'MYSQL_DATABASE=restore_check', '-p', '127.0.0.1::3306', `mysql:${version}`);
-  ui.info('Throwaway MySQL', `${name} (mysql:${version})`);
-  await runChild('docker', runArgs, env);
-  try {
-    const mapped = (await runChild('docker', ['port', name, '3306'], env)).trim().split('\n')[0];
-    const port = Number(mapped?.split(':').pop());
-    const conn = { host: '127.0.0.1', port, username: 'root', password, database: 'restore_check' };
-    await waitForMysql(conn);
-    await use(conn);
-  } finally {
-    // A failed cleanup must not hide the real result; `docker ps` shows a leftover container.
-    await runChild('docker', ['rm', '-f', name], env).catch(() => '');
-  }
-}
-
-async function waitForMysql(conn: Connection): Promise<void> {
-  for (let attempt = 0; attempt < 120; attempt++) {
-    try {
-      await mysqlRows(conn, 'SELECT 1');
-      return;
-    } catch {
-      await sleep(1000);
-    }
-  }
-  throw new Error('Throwaway MySQL did not start within 2 minutes');
-}
-
 export async function dbBackup(options: { target?: string }): Promise<void> {
   ui.section('ðŸ’¾ Database Backup', 'gzipped mysqldump plus a manifest');
   const target = parseTarget(options.target);
@@ -367,7 +304,8 @@ export async function dbBackupVerify(file: string, options: { restore?: boolean 
   ui.section('ðŸ”Ž Backup Check', basename(file));
   const manifest = await verifyBackupFile(file);
   if (options.restore) {
-    await withThrowawayMysql(async (conn) => {
+    await withScratch(async (make) => {
+      const conn = await make();
       await replaceDatabase(conn, file);
       await checkRestored(conn, manifest);
     });

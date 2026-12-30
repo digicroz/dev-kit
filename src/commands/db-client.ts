@@ -1,5 +1,6 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import { parseEnv } from 'node:util';
 
 import chalk from 'chalk';
@@ -126,16 +127,74 @@ export async function runChild(
   return stdout;
 }
 
+const DEFINER = /DEFINER=`(?:[^`]|``)*`@`(?:[^`]|``)*`/g;
+
+/** Lines of a stream; splits only each new chunk, so 1 MB INSERT lines stay linear. */
+export async function* splitLines(source: AsyncIterable<Buffer>): AsyncGenerator<string> {
+  const decoder = new StringDecoder('utf8');
+  let rest = '';
+  for await (const chunk of source) {
+    const parts = decoder.write(chunk).split('\n');
+    const last = parts.pop() ?? '';
+    if (parts.length === 0) {
+      rest += last;
+      continue;
+    }
+    yield rest + (parts[0] ?? '');
+    yield* parts.slice(1);
+    rest = last;
+  }
+  rest += decoder.end();
+  if (rest !== '') {
+    yield rest;
+  }
+}
+
+/** Drops definers: the project admin user may not create objects owned by another user. */
+export async function* toSqlText(lines: AsyncIterable<string>): AsyncGenerator<string> {
+  for await (const line of lines) {
+    yield `${line.startsWith('INSERT INTO ') ? line : line.replace(DEFINER, '')}\n`;
+  }
+}
+
+/** One session over the driver: starting the mysql client takes half a second on some PCs. */
+export async function openSession(conn: Connection) {
+  const mysql = await import('mysql2/promise');
+  return await mysql.createConnection({
+    host: conn.host,
+    port: conn.port,
+    user: conn.username,
+    password: conn.password,
+    database: conn.database,
+    charset: 'utf8mb4',
+    multipleStatements: true,
+    // Same as the mysql client's ssl-mode=REQUIRED: encrypted; the managed CA is not installed here.
+    ...(isLocalHost(conn.host) ? {} : { ssl: { rejectUnauthorized: false } }),
+  });
+}
+
+function isText(row: unknown): row is string[] {
+  return Array.isArray(row) && row.every((value) => typeof value === 'string');
+}
+
+/** The rows of the last statement, every value as text and NULL as `NULL`. */
 export async function mysqlRows(conn: Connection, sql: string): Promise<string[][]> {
-  const out = await runChild(
-    'mysql',
-    [...clientArgs(conn), '--batch', '--skip-column-names', '-e', sql, conn.database],
-    clientEnv(conn),
-  );
-  return out
-    .split('\n')
-    .filter((line) => line.trim() !== '')
-    .map((line) => line.replace(/\r$/, '').split('\t'));
+  const session = await openSession(conn);
+  try {
+    const [results] = await session.query({
+      sql,
+      rowsAsArray: true,
+      typeCast: (field) => field.string('utf8') ?? 'NULL',
+    });
+    const all: unknown[] = Array.isArray(results) ? results : [];
+    if (all.every(isText)) {
+      return all;
+    }
+    const last = all.at(-1);
+    return Array.isArray(last) ? last.filter(isText) : [];
+  } finally {
+    await session.end();
+  }
 }
 
 /** Runs a whole SQL file the way the mysql client does; stops at the first failing statement. */
@@ -158,7 +217,35 @@ export function git(args: string[]): string {
   return spawnSync('git', args, { encoding: 'utf8' }).stdout;
 }
 
-/** Every write: local only to localhost; uat and prod from a clean tree, prod from a v* tag, name typed. */
+/** Many files of git at once. Starting git for each one takes half a second on some PCs. */
+export function gitTexts(objects: readonly string[]): string[] {
+  if (objects.length === 0) {
+    return [];
+  }
+  const { stdout } = spawnSync('git', ['cat-file', '--batch'], {
+    input: `${objects.join('\n')}\n`,
+    maxBuffer: 1024 * 1024 * 1024,
+  });
+  const texts: string[] = [];
+  let at = 0;
+  for (const object of objects) {
+    const end = stdout.indexOf('\n', at);
+    const size = / blob (\d+)$/.exec(stdout.toString('utf8', at, end))?.[1];
+    if (size === undefined) {
+      throw new Error(`git has no ${object}`);
+    }
+    texts.push(stdout.toString('utf8', end + 1, end + 1 + Number(size)));
+    at = end + 1 + Number(size) + 1;
+  }
+  return texts;
+}
+
+/** Whether the checked-out commit is on one of these branches of origin. */
+function isOn(pattern: string): boolean {
+  return git(['branch', '-r', '--contains', 'HEAD', '--list', pattern]).trim() !== '';
+}
+
+/** Every write: local only to localhost; uat and prod only what was merged, with the name typed. */
 export async function confirmWrite(
   target: Target,
   conn: Connection,
@@ -173,11 +260,15 @@ export async function confirmWrite(
   if (git(['status', '--porcelain', '--untracked-files=no']).trim() !== '') {
     throw new Error('The working tree must be clean to write to uat or prod');
   }
-  const tagged = git(['tag', '--points-at', 'HEAD'])
-    .split('\n')
-    .some((tag) => tag.startsWith('v'));
-  if (target === 'prod' && !tagged) {
-    throw new Error('Prod is written only from a commit with a v* tag');
+  if (target === 'uat' && !isOn('origin/main') && !isOn('origin/uat')) {
+    throw new Error('Uat is written only from a commit that is merged to main');
+  }
+  const prodBranch = readConfig()?.database?.prodBranch ?? 'stable';
+  if (
+    target === 'prod' &&
+    !['origin/release/*', 'origin/hotfix/*', `origin/${prodBranch}`].some((name) => isOn(name))
+  ) {
+    throw new Error(`Prod is written only from a release/*, hotfix/* or ${prodBranch} commit`);
   }
   if (!process.stdin.isTTY) {
     // Only a real env var (a CI secret, the infra server) may stand in for typing; never an env file.
