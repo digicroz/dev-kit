@@ -1,6 +1,6 @@
 {
   "name": "@digicroz/dev-kit",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "A comprehensive CLI toolkit for modern development workflows - featuring task automation, project cleaning, and developer utilities",
   "keywords": [
     "automation",
