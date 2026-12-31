@@ -14,15 +14,18 @@ import { clearCloneConfig, clone } from '../src/commands/clone.js';
 import { updateConfig } from '../src/commands/config.js';
 import { dbStatus, dbDumpCreate, dbDumpApply, dbDropAllTables } from '../src/commands/database.js';
 import { dbBackup, dbBackupVerify, dbRestore } from '../src/commands/db-backup.js';
-import { dbClone, dbMigrate } from '../src/commands/db-migrate.js';
+import { dbLock, dbNew } from '../src/commands/db-files.js';
 import {
-  dbBaseline,
-  dbCheck,
-  dbLock,
-  dbMigrationStatus,
-  dbRecord,
+  dbBuild,
+  dbClone,
+  dbDiff,
+  dbMigrate,
+  dbReset,
+  dbTrial,
   dbVerify,
-} from '../src/commands/db-migrations.js';
+} from '../src/commands/db-migrate.js';
+import { dbBaseline, dbCheck, dbMigrationStatus, dbRecord } from '../src/commands/db-migrations.js';
+import { dbSeed } from '../src/commands/db-reference.js';
 import { deployUat, deployProd, releaseNpmPackage } from '../src/commands/deploy.js';
 import { dev } from '../src/commands/dev.js';
 import { doctor } from '../src/commands/doctor.js';
@@ -764,8 +767,6 @@ async function main() {
     .description(
       chalk.gray('🧾 Migration rules: lock, frozen files, numbering, destructive markers'),
     )
-    .option('--remote', 'Also compare with the target database')
-    .option('--target <target>', 'Database for --remote', 'uat')
     .action(async (...args) => {
       const cmd = createEnhancedCommand('Migration check', 'Checking migrations', dbCheck, true);
       await cmd.execute(...args);
@@ -773,7 +774,7 @@ async function main() {
 
   dbCommand
     .command('lock')
-    .description(chalk.gray('🔒 Write migrations.lock; refuses to change files already on main'))
+    .description(chalk.gray('🔒 Write migrations.lock; refuses to change files that ran on prod'))
     .action(async (...args) => {
       const cmd = createEnhancedCommand('Migration lock', 'Hashing migrations', dbLock, true);
       await cmd.execute(...args);
@@ -791,7 +792,8 @@ async function main() {
 
   dbCommand
     .command('record <version>')
-    .description(chalk.gray('✍️ Record one migration that was run by hand'))
+    .description(chalk.gray('✍️ Record a migration that was finished by hand, or undone'))
+    .option('--undone', 'Nothing of the failed migration is left in the database')
     .option('--target <target>', 'local, uat or prod', 'local')
     .action(async (...args) => {
       const cmd = createEnhancedCommand('Migration record', 'Recording', dbRecord, true);
@@ -800,12 +802,14 @@ async function main() {
 
   dbCommand
     .command('migrate')
-    .description(chalk.gray('🚚 Apply pending migrations in order (prod: backup first)'))
+    .description(chalk.gray('🚚 Apply pending migrations in order (uat and prod: backup first)'))
     .option('--target <target>', 'local, uat or prod', 'local')
-    .option(
-      '--allow-out-of-order',
-      'Apply files below the highest applied version (after a hotfix)',
-    )
+    .option('--allow-out-of-order', 'Local and uat: apply files below the highest applied version')
+    .option('--patch', 'Prod: only the patches of its last version')
+    .option('--dry-run', 'Show what would run; needs only read rights')
+    .option('--update-file <file>', 'Your own catch-up SQL for changed drafts')
+    .option('--approved <plan>', 'Run only if the plan is still this one')
+    .option('--no-backup', 'Uat: rely on the backups of the database host')
     .action(async (...args) => {
       const cmd = createEnhancedCommand('Migrate', 'Migrating', dbMigrate, true);
       await cmd.execute(...args);
@@ -823,10 +827,70 @@ async function main() {
 
   dbCommand
     .command('verify')
-    .description(chalk.gray('✅ Fail if an applied migration was edited or has no file'))
+    .description(chalk.gray('✅ Fail unless everything ran and the structure matches'))
     .option('--target <target>', 'local, uat or prod', 'local')
     .action(async (...args) => {
       const cmd = createEnhancedCommand('Migration verify', 'Verifying', dbVerify, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('new <name>')
+    .description(chalk.gray('🆕 Create the next migration file'))
+    .option('--patch', 'An urgent fix for prod, numbered after its last version')
+    .action(async (name, options, ...args) => {
+      const create = async () => dbNew(name, options);
+      const cmd = createEnhancedCommand('New migration', 'Creating', create, true);
+      await cmd.execute(options, ...args);
+    });
+
+  dbCommand
+    .command('trial')
+    .description(chalk.gray('🧪 Run the pending migrations on a throwaway copy with all rows'))
+    .option('--target <target>', 'local, uat or prod', 'uat')
+    .option('--from-backup <file>', 'Copy a dk db backup instead of the database')
+    .option('--patch', 'Prod: only the patches of its last version')
+    .option('--update-file <file>', 'Your own catch-up SQL for changed drafts')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Trial', 'Trying', dbTrial, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('diff')
+    .description(chalk.gray('🔍 Compare a database with its migrations, or with another one'))
+    .option('--target <target>', 'local, uat or prod', 'uat')
+    .option('--with <target>', 'The other database')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Database diff', 'Comparing', dbDiff, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('build')
+    .description(chalk.gray('🏗️ Run every migration in an empty throwaway database, for checks'))
+    .option('--run <command>', 'A command to run while that database exists, with its URL')
+    .option('--target <target>', 'Whose files to include: uat or prod', 'prod')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Clean build', 'Building', dbBuild, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('reset')
+    .description(chalk.gray('♻️ Empty the local database and build it from the files'))
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Reset', 'Resetting', dbReset, true);
+      await cmd.execute(...args);
+    });
+
+  dbCommand
+    .command('seed')
+    .description(chalk.gray('🌱 Run database/seeds/<target>; never on prod'))
+    .option('--target <target>', 'local or uat', 'local')
+    .option('--check', 'Only check that the seeds can run twice, on a throwaway database')
+    .action(async (...args) => {
+      const cmd = createEnhancedCommand('Seed', 'Seeding', dbSeed, true);
       await cmd.execute(...args);
     });
 

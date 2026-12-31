@@ -329,3 +329,29 @@ MIT License - see the [LICENSE](LICENSE) file for details.
 [Report Bug](https://github.com/digicroz/dev-kit/issues) • [Request Feature](https://github.com/digicroz/dev-kit/issues) • [Documentation](https://github.com/digicroz/dev-kit#readme)
 
 </div>
+
+## Database migrations (MySQL)
+
+Migrations are plain SQL files: `v41_add_coupons.sql`, or `v40-patch-1_fix_index.sql` for an urgent fix
+that goes ahead of the ones that wait. A file is a draft until its run on prod starts, and frozen after
+that. The files of the prod branch (`prodBranch`, by default `stable`) count as frozen.
+
+| Command                                         | What it does                                                                       |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `dk db new <name> [--patch]`                    | Creates the next file                                                              |
+| `dk db lock`, `dk db check`                     | Writes the hashes; checks names, frozen files and risky SQL                        |
+| `dk db migrate [--target uat\|prod]`            | Applies what is pending. On local and uat it also brings changed drafts up to date |
+| `dk db migrate --dry-run`                       | Shows the plan and its SQL. Needs only read rights                                 |
+| `dk db migrate --target prod --approved <plan>` | Runs only if the plan is still the approved one                                    |
+| `dk db trial --target <t>`                      | The same run on a throwaway copy with all rows                                     |
+| `dk db verify --target <t>`                     | Fails unless everything ran and the structure matches                              |
+| `dk db diff [--with <t>]`                       | Compares a database with its migrations, or with another database                  |
+| `dk db clone uat`                               | Local becomes a masked copy of uat                                                 |
+| `dk db reset`, `dk db build`, `dk db seed`      | Builds local again; a clean build for checks; test rows                            |
+| `dk db record vN [--undone]`                    | After a run broke off: says what a person did about it                             |
+
+- Renames and changed `INSERT`, `UPDATE` or `DELETE` statements in a draft are never guessed. Give the
+  SQL yourself with `--update-file`.
+- The first line `-- target: uat` or `-- target: prod` limits a file to one side. It may change rows only.
+- `trial`, `verify`, `diff` and changed drafts need a throwaway MySQL: Docker, or a server in
+  `DK_SCRATCH_URL`.

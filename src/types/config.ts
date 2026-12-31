@@ -22,6 +22,12 @@ export type DatabaseConfig = {
   baselineDir?: string;
   maskFile?: string;
   mysqlVersion?: string;
+  /** The branch prod is deployed from. Its migrations are frozen. */
+  prodBranch?: string;
+  /** Freezes v1 to this version, for a project whose prod branch does not exist yet. */
+  frozenUpTo?: number;
+  seedsDir?: string;
+  referenceDataFile?: string;
   dbName?: string;
   dbType?: DatabaseType;
 };
