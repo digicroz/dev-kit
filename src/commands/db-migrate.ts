@@ -21,6 +21,7 @@ import {
   clientEnv,
   confirmWrite,
   connect,
+  isMissingProd,
   mysqlRows,
   openSession,
   parseTarget,
@@ -121,6 +122,15 @@ async function tableCount(conn: Connection): Promise<number> {
     'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()',
   );
   return Number(rows[0]?.[0]);
+}
+
+/** For an empty database baseline is wrong advice: it records files without running them. */
+async function noHistory(conn: Connection): Promise<Error> {
+  return new Error(
+    (await tableCount(conn)) === 0
+      ? `${conn.database} is empty: run dk db migrate, which builds it from the files`
+      : `${conn.database} has tables but no ${TABLE}: run dk db baseline first`,
+  );
 }
 
 /** An empty database gets the newest baseline, and then runs the files like any other. */
@@ -234,7 +244,10 @@ async function migrateAll(work: Work, options: Options, backup?: () => Promise<u
   const { conn, target, migrations } = work;
   const isEmpty = (await readHistory(conn)) === null;
   if (isEmpty && (await tableCount(conn)) > 0) {
-    throw new Error(`${conn.database} has tables but no ${TABLE}: run dk db baseline first`);
+    throw await noHistory(conn);
+  }
+  if (isEmpty && options.patch) {
+    throw new Error(`${conn.database} is empty, so there is nothing to patch: run without --patch`);
   }
   const { rows } = await readRows(conn, target, migrations);
   const pending = selectPending(rows, target, options);
@@ -281,6 +294,10 @@ export async function dbMigrate(options: Options): Promise<void> {
   ui.section('🚚 Migrate', options.dryRun ? 'show what would run' : 'apply pending migrations');
   const target = parseTarget(options.target);
   const migrations = loadChecked();
+  if (options.dryRun && isMissingProd(target)) {
+    ui.success('No prod database yet', 'nothing to migrate');
+    return;
+  }
   if (options.dryRun) {
     await migrateAll({ conn: connect(target, 'user'), target, migrations }, options);
     return;
@@ -338,10 +355,14 @@ export async function dbVerify(options: { target?: string }): Promise<void> {
   ui.section('✅ Migration Verify', 'everything applied, and the structure is as it should be');
   const target = parseTarget(options.target);
   const migrations = loadChecked();
+  if (isMissingProd(target)) {
+    ui.success('No prod database yet', 'nothing to verify');
+    return;
+  }
   const conn = connect(target, 'user');
   const { history, rows } = await readRows(conn, target, migrations);
   if (!history) {
-    throw new Error(`No ${TABLE} table: run dk db baseline first`);
+    throw await noHistory(conn);
   }
   report(`${target} is not ready`, [
     ...failedProblems(rows),
@@ -373,7 +394,7 @@ export async function dbDiff(options: { target?: string; with?: string }): Promi
   const { history } = await readRows(conn, target, migrations);
   if (options.with === undefined) {
     if (!history) {
-      throw new Error(`No ${TABLE} table: run dk db baseline first`);
+      throw await noHistory(conn);
     }
     report(`${target} differs from its migrations`, [
       ...(await driftOf(conn, history, migrations)),

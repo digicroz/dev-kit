@@ -127,17 +127,34 @@ function hashesOn(ref: string, dir: string): Map<string, string> {
   return new Map(files.map((file, index) => [file, hashSql(texts[index] ?? '')]));
 }
 
+/** Whether the config of a branch says `noProd`. */
+function saysNoProd(ref: string): boolean {
+  const text = hasRef(ref) ? git(['show', `${ref}:./dk.config.json`]) : '';
+  if (text === '') {
+    return false;
+  }
+  const config: { database?: { noProd?: boolean } } | null = JSON.parse(text);
+  return config?.database?.noProd === true;
+}
+
 /**
  * Files whose prod run has started. `DK_FROZEN_FILE` is the list of infra-service; the prod branch
- * holds only what was applied; `frozenUpTo` is for a project that has no prod branch yet.
+ * holds only what was applied, unless it was merged while there was no prod database; `frozenUpTo`
+ * is for a project that has no prod branch yet.
  */
 function frozenHashes(dir: string, onMain: Map<string, string>): Map<string, string> {
   const db = readConfig()?.database;
   const listed = process.env['DK_FROZEN_FILE'];
   const upTo = db?.frozenUpTo;
+  if (db?.noProd && upTo !== undefined) {
+    throw new Error(
+      'dk.config.json has both noProd and frozenUpTo: nothing is frozen without a prod',
+    );
+  }
+  const prodBranch = `origin/${db?.prodBranch ?? 'stable'}`;
   return new Map([
     ...[...onMain].filter(([file]) => upTo !== undefined && toMigration(file, '').version <= upTo),
-    ...hashesOn(`origin/${db?.prodBranch ?? 'stable'}`, dir),
+    ...(saysNoProd(prodBranch) ? [] : hashesOn(prodBranch, dir)),
     ...(listed ? parseLock(readFileSync(listed, 'utf8')) : []),
   ]);
 }

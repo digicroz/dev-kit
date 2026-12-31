@@ -53,6 +53,24 @@ export function targetUrl(target: Target, envName: string): string {
   return url;
 }
 
+const urlNames = () => {
+  const db = readConfig()?.database;
+  return [db?.dbUrlEnvName, db?.dbAdminUrlEnvName].filter((name) => name !== undefined);
+};
+
+/** Whether the config says that prod does not exist yet. A missing URL alone never means that. */
+export function isMissingProd(target: Target): boolean {
+  if (target !== 'prod' || !readConfig()?.database?.noProd) {
+    return false;
+  }
+  const own = existsSync('.env.prod') ? parseEnv(readFileSync('.env.prod', 'utf8')) : {};
+  const set = urlNames().find((name) => [process.env[name], own[name]].some(Boolean));
+  if (set !== undefined) {
+    throw new Error(`dk.config.json says noProd, but ${set} is set for prod: remove noProd`);
+  }
+  return true;
+}
+
 /** `admin` changes the schema; `user` (CRUD only) is enough for reading. */
 export function connect(target: Target, role: 'admin' | 'user'): Connection {
   const db = readConfig()?.database;
@@ -61,6 +79,9 @@ export function connect(target: Target, role: 'admin' | 'user'): Connection {
     throw new Error(
       'dk.config.json needs a mysql database with dbUrlEnvName and dbAdminUrlEnvName',
     );
+  }
+  if (isMissingProd(target)) {
+    throw new Error('There is no prod database yet: remove noProd from dk.config.json first');
   }
   const conn = parseDatabaseUrl(targetUrl(target, envName));
   ui.info(`DB: ${target}`, `${conn.database} on ${conn.host}`);

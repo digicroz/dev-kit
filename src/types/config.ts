@@ -24,6 +24,8 @@ export type DatabaseConfig = {
   mysqlVersion?: string;
   /** The branch prod is deployed from. Its migrations are frozen. */
   prodBranch?: string;
+  /** There is no prod database yet: nothing is frozen and the prod checks pass. Remove it before the first prod run. */
+  noProd?: boolean;
   /** Freezes v1 to this version, for a project whose prod branch does not exist yet. */
   frozenUpTo?: number;
   seedsDir?: string;
