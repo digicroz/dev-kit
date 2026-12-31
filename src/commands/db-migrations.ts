@@ -392,7 +392,10 @@ export async function dbMigrationStatus(options: { target?: string }): Promise<v
   const [version] = (await mysqlRows(conn, 'SELECT VERSION()'))[0] ?? [];
   ui.info('Server', `MySQL ${version ?? '?'}`);
   if (!history) {
-    ui.warning(`No ${TABLE} table`, 'Every file shows as pending until dk db baseline runs');
+    ui.warning(
+      `No ${TABLE} table`,
+      'dk db migrate builds an empty database; one that has tables needs dk db baseline first',
+    );
   }
   printRows(rows);
   for (const problem of failedProblems(rows)) {

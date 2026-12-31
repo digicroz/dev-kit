@@ -350,6 +350,10 @@ that. The files of the prod branch (`prodBranch`, by default `stable`) count as 
 | `dk db reset`, `dk db build`, `dk db seed`      | Builds local again; a clean build for checks; test rows                            |
 | `dk db record vN [--undone]`                    | After a run broke off: says what a person did about it                             |
 
+- No prod database yet: set `"noProd": true` in the `database` part of `dk.config.json`. Nothing is
+  frozen, and `migrate --dry-run` and `verify` pass for prod. Remove it once the database exists; dk
+  refuses it when a prod URL is set, and a missing URL without it is still an error.
+- An empty prod database needs no baseline: `migrate` builds it from the files.
 - Renames and changed `INSERT`, `UPDATE` or `DELETE` statements in a draft are never guessed. Give the
   SQL yourself with `--update-file`.
 - The first line `-- target: uat` or `-- target: prod` limits a file to one side. It may change rows only.

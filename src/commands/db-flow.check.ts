@@ -150,6 +150,57 @@ async function everywhereThenFrozen({
   git('checkout', '-q', '--', '.');
 }
 
+async function prodComesLater({
+  root,
+  git,
+  write,
+  prod,
+  passes,
+  fails,
+  plan,
+  merge,
+}: Project): Promise<void> {
+  console.log('11. no prod yet, then an empty one');
+  const config = join(root, 'dk.config.json');
+  const withProd = readFileSync(config, 'utf8');
+  const prodUrls = readFileSync(join(root, '.env.prod'), 'utf8');
+  const setNoProd = (more = '') => {
+    writeFileSync(config, withProd.replace('"dbType"', `"noProd":true,${more}"dbType"`));
+  };
+  write('v1_shop.sql', 'CREATE TABLE coupons (id INT PRIMARY KEY AUTO_INCREMENT);\n');
+  setNoProd('"frozenUpTo":1,');
+  await fails('check', /both noProd and frozenUpTo/);
+  setNoProd();
+  await merge('main', 'release/1');
+  await fails('verify --target prod', /remove noProd/);
+  rmSync(join(root, '.env.prod'));
+  assert.match(await passes('verify --target prod'), /No prod database yet/);
+  await passes('migrate --target prod --dry-run');
+  await fails('migrate --target prod', /remove noProd/);
+  await merge('stable');
+  // Merged to stable, but it never ran on a prod: still a draft.
+  write('v1_shop.sql', SHOP);
+  await merge('main');
+  await passes('check');
+
+  writeFileSync(config, withProd);
+  await merge('main', 'release/2');
+  await fails('verify --target prod', /is not set/);
+  writeFileSync(join(root, '.env.prod'), prodUrls);
+  await fails('verify --target prod', /is empty: run dk db migrate/);
+  await fails('diff --target prod', /is empty/);
+  await passes('status --target prod');
+  await fails('migrate --target prod --patch --dry-run', /nothing to patch/);
+  await passes('trial --target prod');
+  await passes(`migrate --target prod --approved ${await plan()}`);
+  await passes('verify --target prod');
+  assert.equal(await column(prod, 'code'), 'varchar(20)');
+  await merge('stable');
+  write('v1_shop.sql', 'CREATE TABLE coupons (id INT PRIMARY KEY);\n');
+  await fails('lock', /Frozen/);
+  git('checkout', '-q', '--', '.');
+}
+
 async function changedDrafts({
   root,
   write,
@@ -347,6 +398,7 @@ async function olderHistoryTable({ root, write, local, passes, merge }: Project)
 await withScratch(async (make) => {
   const flows = [
     everywhereThenFrozen,
+    prodComesLater,
     changedDrafts,
     hotPatch,
     joinedDraftsAndHandEdits,
