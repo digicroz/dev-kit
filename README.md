@@ -357,5 +357,9 @@ that. The files of the prod branch (`prodBranch`, by default `stable`) count as 
 - Renames and changed `INSERT`, `UPDATE` or `DELETE` statements in a draft are never guessed. Give the
   SQL yourself with `--update-file`.
 - The first line `-- target: uat` or `-- target: prod` limits a file to one side. It may change rows only.
+- What ran is recorded in the table `_dc_schema_migrations`. Before dk 1.3.0 it was `_schema_migrations`:
+  `migrate`, `record` and `clone` (local only) rename it and keep every row, and commands that only read
+  accept both names. A dk older than 1.3.0 does not find the new name, so update it everywhere first. Do
+  not follow its advice to run `baseline`.
 - `trial`, `verify`, `diff` and changed drafts need a throwaway MySQL: Docker, or a server in
   `DK_SCRATCH_URL`.

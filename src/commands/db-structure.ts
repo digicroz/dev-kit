@@ -8,7 +8,11 @@ import {
 } from './db-client.js';
 
 /** The history table is dk's own and differs between databases on purpose. */
-export const TABLE = '_schema_migrations';
+export const TABLE = '_dc_schema_migrations';
+/** Its name before dk 1.3.0. `migrate` renames it; everything that only reads accepts both. */
+export const OLD_TABLE = '_schema_migrations';
+export const HISTORY_TABLES: readonly string[] = [TABLE, OLD_TABLE];
+const HISTORY_NAMES = `('${HISTORY_TABLES.join("', '")}')`;
 
 type Table = {
   /** By column name, in order. */
@@ -44,7 +48,7 @@ export function parseTables(dump: string): Map<string, Table> {
   for (const [, name = '', body = '', rawOptions = ''] of dump
     .replaceAll('\r\n', '\n')
     .matchAll(CREATE)) {
-    if (name === TABLE) {
+    if (HISTORY_TABLES.includes(name)) {
       continue;
     }
     const options = rawOptions.replace(/ AUTO_INCREMENT=\d+/, '');
@@ -97,15 +101,17 @@ export async function readStructure(conn: Connection): Promise<Structure> {
     // The history table always has two triggers; a user that sees none has no TRIGGER right.
     mysqlRows(
       conn,
-      `SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '${TABLE}'),
-        (SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = DATABASE() AND event_object_table = '${TABLE}')`,
+      `SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ${HISTORY_NAMES}),
+        (SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = DATABASE() AND event_object_table IN ${HISTORY_NAMES})`,
     ),
   ]);
   return {
     tables: parseTables(dump),
     code: new Map(
       code
-        .filter(([name = '']) => !name.startsWith(`trigger ${TABLE}_`))
+        .filter(
+          ([name = '']) => !HISTORY_TABLES.some((table) => name.startsWith(`trigger ${table}_no_`)),
+        )
         .map(([name = '', body = '']) => [name, body]),
     ),
     seesCode: seen[0]?.[0] === '0' || seen[0]?.[1] !== '0',

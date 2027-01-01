@@ -782,7 +782,9 @@ async function main() {
 
   dbCommand
     .command('baseline')
-    .description(chalk.gray('📌 Create _schema_migrations and record v1..vN without running them'))
+    .description(
+      chalk.gray('📌 Create _dc_schema_migrations and record v1..vN without running them'),
+    )
     .requiredOption('--up-to <version>', 'Last version the database already has, e.g. v6')
     .option('--target <target>', 'local, uat or prod', 'local')
     .action(async (...args) => {
