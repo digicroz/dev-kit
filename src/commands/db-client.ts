@@ -8,13 +8,11 @@ import inquirer from 'inquirer';
 
 import { readConfig } from '../utils/config.js';
 import { ui } from '../utils/ui-helpers.js';
-import { parseDatabaseUrl } from './database.js';
+import { isLocalHost, parseDatabaseUrl } from './database.js';
 
 const TARGETS = ['local', 'uat', 'prod'] as const;
 export type Target = (typeof TARGETS)[number];
 export type Connection = ReturnType<typeof parseDatabaseUrl>;
-
-const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1', '[::1]'];
 
 export function parseTarget(value: string | undefined, flag = '--target'): Target {
   const target = TARGETS.find((t) => t === (value ?? 'local'));
@@ -86,10 +84,6 @@ export function connect(target: Target, role: 'admin' | 'user'): Connection {
   const conn = parseDatabaseUrl(targetUrl(target, envName));
   ui.info(`DB: ${target}`, `${conn.database} on ${conn.host}`);
   return conn;
-}
-
-export function isLocalHost(host: string): boolean {
-  return LOCAL_HOSTS.includes(host);
 }
 
 export function clientArgs(conn: Connection): string[] {
@@ -190,7 +184,10 @@ export async function openSession(conn: Connection) {
     charset: 'utf8mb4',
     multipleStatements: true,
     // Same as the mysql client's ssl-mode=REQUIRED: encrypted; the managed CA is not installed here.
-    ...(isLocalHost(conn.host) ? {} : { ssl: { rejectUnauthorized: false } }),
+    // A local one: see driverSecurity.
+    ...(isLocalHost(conn.host)
+      ? { allowPublicKeyRetrieval: true }
+      : { ssl: { rejectUnauthorized: false } }),
   });
 }
 

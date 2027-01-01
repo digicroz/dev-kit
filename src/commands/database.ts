@@ -338,7 +338,7 @@ async function testMySQLConnection(
       };
     }
 
-    const connection = await mysql.createConnection(dbUrl);
+    const connection = await mysql.createConnection({ uri: dbUrl, ...driverSecurity(dbUrl) });
     await connection.ping();
     await connection.end();
 
@@ -500,6 +500,20 @@ export function parseDatabaseUrl(url: string): {
     password: decodeURIComponent(urlObj.password),
     database: urlObj.pathname.slice(1).split('?')[0] ?? '', // Remove leading slash and query params
   };
+}
+
+const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1', '[::1]'];
+
+export function isLocalHost(host: string): boolean {
+  return LOCAL_HOSTS.includes(host);
+}
+
+/**
+ * A local MySQL has no encryption, and there is no network on which its key could be swapped. The
+ * driver refuses the login to one without this.
+ */
+export function driverSecurity(url: string): { allowPublicKeyRetrieval?: true } {
+  return isLocalHost(new URL(url).hostname) ? { allowPublicKeyRetrieval: true } : {};
 }
 
 // Database dump create command
@@ -791,7 +805,7 @@ export async function dbDumpApply(options: { version?: string } = {}): Promise<v
 
     // Check if database has existing tables
     const mysql = await import('mysql2/promise');
-    const connection = await mysql.createConnection(dbUrl);
+    const connection = await mysql.createConnection({ uri: dbUrl, ...driverSecurity(dbUrl) });
 
     try {
       const [tables] = await connection.execute<RowDataPacket[]>('SHOW TABLES');
@@ -1085,7 +1099,7 @@ export async function dbDropAllTables(options: { force?: boolean } = {}): Promis
 
     // Connect to MySQL and execute the drop tables script
     const mysql = await import('mysql2/promise');
-    const connection = await mysql.createConnection(dbUrl);
+    const connection = await mysql.createConnection({ uri: dbUrl, ...driverSecurity(dbUrl) });
 
     try {
       // Disable foreign key checks to avoid constraint issues
