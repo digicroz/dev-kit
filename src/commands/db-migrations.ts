@@ -23,7 +23,7 @@ import {
   type Migration,
   type Side,
 } from './db-files.js';
-import { TABLE } from './db-structure.js';
+import { OLD_TABLE, TABLE } from './db-structure.js';
 
 /**
  * `start` is written before a file runs, so a run that broke off is seen. `update` is a draft that
@@ -56,12 +56,27 @@ export function sideOf(target: Target): Side {
   return target === 'prod' ? 'prod' : 'uat';
 }
 
-async function columnsOf(conn: Connection): Promise<Set<string>> {
+/** The history table under its present or its old name, or null without one. */
+async function findTable(conn: Connection): Promise<{ name: string; columns: Set<string> } | null> {
   const rows = await mysqlRows(
     conn,
-    `SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = '${TABLE}'`,
+    `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name IN ('${TABLE}', '${OLD_TABLE}')`,
   );
-  return new Set(rows.map(([name = '']) => name));
+  const names = new Set(rows.map(([name = '']) => name));
+  if (names.size > 1) {
+    throw new Error(
+      `${conn.database} has both ${TABLE} and ${OLD_TABLE}, so its history is not clear. ` +
+        `A dk older than 1.3.0 may have made ${OLD_TABLE} again: compare the two and remove the wrong one by hand`,
+    );
+  }
+  const [name] = names;
+  return name === undefined
+    ? null
+    : { name, columns: new Set(rows.map(([, column = '']) => column)) };
+}
+
+export async function hasOldName(conn: Connection): Promise<boolean> {
+  return (await findTable(conn))?.name === OLD_TABLE;
 }
 
 function toMethod(value: string | undefined): Method {
@@ -78,16 +93,16 @@ function fromHex(value: string): string | null {
 
 /** Every row in the order it was written, or null without a history table. */
 export async function readHistory(conn: Connection): Promise<Applied[] | null> {
-  const columns = await columnsOf(conn);
-  if (columns.size === 0) {
+  const table = await findTable(conn);
+  if (!table) {
     return null;
   }
-  const isOld = !columns.has('revision');
+  const isOld = !table.columns.has('revision');
   const rows = await mysqlRows(
     conn,
     `SELECT version, ${isOld ? '0' : 'patch'}, file_name, sha256, method, applied_by, applied_at,
       ${isOld ? "'-', '-'" : "COALESCE(HEX(sql_text), '-'), COALESCE(HEX(ran_sql), '-')"}
-      FROM ${TABLE} ORDER BY ${isOld ? 'version' : 'run_order'}`,
+      FROM ${table.name} ORDER BY ${isOld ? 'version' : 'run_order'}`,
   );
   return rows.map(
     ([version, patch, file = '', sha256 = '', method, by = '', at = '', sql = '-', ran = '-']) => ({
@@ -235,21 +250,47 @@ const UPGRADE_TABLE = `ALTER TABLE ${TABLE}
   DROP PRIMARY KEY,
   ADD PRIMARY KEY (version, patch, revision),
   ADD UNIQUE KEY unique_run_order (run_order)`;
-const APPEND_ONLY = ['UPDATE', 'DELETE'].map(
-  (event) =>
-    `CREATE TRIGGER IF NOT EXISTS ${TABLE}_no_${event.toLowerCase()} BEFORE ${event} ON ${TABLE} ` +
-    `FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${TABLE} is append-only'`,
-);
+const EVENTS = ['UPDATE', 'DELETE'];
+const triggerName = (table: string, event: string) => `${table}_no_${event.toLowerCase()}`;
+
+/**
+ * What is still to do for a complete history table, in an order that can break off anywhere: the
+ * rename keeps the old triggers, and they go only when the new ones are there.
+ */
+async function historySteps(conn: Connection): Promise<string[]> {
+  const table = await findTable(conn);
+  const rows = await mysqlRows(
+    conn,
+    `SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE() AND event_object_table = '${table?.name ?? TABLE}'`,
+  );
+  const triggers = new Set(rows.map(([name = '']) => name));
+  return [
+    ...(table ? [] : [CREATE_TABLE]),
+    ...(table?.name === OLD_TABLE ? [`RENAME TABLE ${OLD_TABLE} TO ${TABLE}`] : []),
+    ...(table && !table.columns.has('revision') ? [UPGRADE_TABLE] : []),
+    ...EVENTS.filter((event) => !triggers.has(triggerName(TABLE, event))).map(
+      (event) =>
+        `CREATE TRIGGER ${triggerName(TABLE, event)} BEFORE ${event} ON ${TABLE} ` +
+        `FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${TABLE} is append-only'`,
+    ),
+    ...EVENTS.map((event) => triggerName(OLD_TABLE, event))
+      .filter((name) => triggers.has(name))
+      .map((name) => `DROP TRIGGER ${name}`),
+  ];
+}
+
+export async function isHistoryComplete(conn: Connection): Promise<boolean> {
+  return (await historySteps(conn)).length === 0;
+}
 
 /** Makes the history table, or brings an older one up to date. */
 export async function prepareHistoryTable(conn: Connection): Promise<void> {
-  const columns = await columnsOf(conn);
-  if (columns.has('revision')) {
-    return;
-  }
   // One at a time: in a query with several statements, MySQL keeps the `;` as part of the trigger.
-  for (const sql of [columns.size === 0 ? CREATE_TABLE : UPGRADE_TABLE, ...APPEND_ONLY]) {
+  for (const sql of await historySteps(conn)) {
     await mysqlRows(conn, sql);
+    if (sql.startsWith('RENAME')) {
+      ui.success('History table renamed', `${OLD_TABLE} is ${TABLE} now`);
+    }
   }
 }
 

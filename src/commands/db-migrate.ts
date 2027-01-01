@@ -36,8 +36,10 @@ import { databaseDir, loadChecked, report, type Migration } from './db-files.js'
 import {
   changedProblems,
   failedProblems,
+  hasOldName,
   highestKey,
   insertRows,
+  isHistoryComplete,
   latest,
   outOfOrder,
   prepareHistoryTable,
@@ -51,7 +53,13 @@ import {
 } from './db-migrations.js';
 import { referenceProblems } from './db-reference.js';
 import { copyDatabase, withScratch } from './db-scratch.js';
-import { readStructure, structureDifferences, TABLE } from './db-structure.js';
+import {
+  readStructure,
+  structureDifferences,
+  HISTORY_TABLES,
+  OLD_TABLE,
+  TABLE,
+} from './db-structure.js';
 
 const CHECK_LINE = /^-- check: (.+)$/gm;
 /** A change that waits longer for a table blocks every query after it. */
@@ -257,6 +265,9 @@ async function migrateAll(work: Work, options: Options, backup?: () => Promise<u
     throw new Error(`Approved was ${options.approved}, but the plan is ${plan} now`);
   }
   if (options.dryRun) {
+    if (await hasOldName(conn)) {
+      ui.info('History table', `the run renames ${OLD_TABLE} to ${TABLE}`);
+    }
     await catchUp(work, rows, options);
     for (const m of pending) {
       console.log(`\n-- ${m.file}\n${m.sql}`);
@@ -267,6 +278,10 @@ async function migrateAll(work: Work, options: Options, backup?: () => Promise<u
     throw new Error('Without a terminal, prod needs --approved <plan>');
   }
   if (pending.length === 0 && changedProblems(rows).length === 0) {
+    if (!isEmpty && !(await isHistoryComplete(conn))) {
+      await backup?.();
+      await prepareHistoryTable(conn);
+    }
     ui.success('Nothing to apply', `${conn.database} has every migration`);
     return;
   }
@@ -341,7 +356,7 @@ export async function dbTrial(options: Options & { fromBackup?: string }): Promi
     await migrateAll(work, { ...options, approved });
     const after = await countTables(copy);
     const changes = Object.keys({ ...before, ...after })
-      .filter((name) => name !== TABLE && before[name] !== after[name])
+      .filter((name) => !HISTORY_TABLES.includes(name) && before[name] !== after[name])
       .map((name) => `${name}: ${before[name] ?? 'new'} → ${after[name] ?? 'gone'}`);
     ui.success(
       'Trial passed',
@@ -573,7 +588,12 @@ export async function dbClone(source: string): Promise<void> {
       }
       await prepareHistoryTable(to);
       await emptyTables(to);
+      // The rows name their table, so for an older uat it has the old name while they load.
+      if (await hasOldName(from)) {
+        await mysqlRows(to, `RENAME TABLE ${TABLE} TO ${OLD_TABLE}`);
+      }
       await copyRows(from, to);
+      await prepareHistoryTable(to);
       await applyMask(to);
     } catch (error) {
       // Rows may be here unmasked: leave nothing behind.

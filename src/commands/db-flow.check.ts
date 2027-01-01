@@ -376,7 +376,7 @@ async function olderHistoryTable({ root, write, local, passes, merge }: Project)
   await passes('reset');
   await runSql(
     local,
-    `DROP TABLE _schema_migrations;
+    `DROP TABLE _dc_schema_migrations;
      CREATE TABLE _schema_migrations (version INT UNSIGNED NOT NULL, file_name VARCHAR(255) NOT NULL, sha256 CHAR(64) NOT NULL,
        method ENUM('baseline','record','migrate') NOT NULL, applied_by VARCHAR(255) NOT NULL, db_user VARCHAR(255) NOT NULL,
        applied_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), PRIMARY KEY (version));
@@ -393,6 +393,112 @@ async function olderHistoryTable({ root, write, local, passes, merge }: Project)
   }
   await passes('migrate');
   await passes('verify');
+  assert.deepEqual(await historyNames(local), NEW_NAMES);
+}
+
+const NEW_NAMES = [
+  '_dc_schema_migrations',
+  '_dc_schema_migrations_no_delete',
+  '_dc_schema_migrations_no_update',
+];
+
+/** The history table and its triggers, as they are called now. */
+async function historyNames(conn: Connection): Promise<string[]> {
+  const rows = await mysqlRows(
+    conn,
+    `SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name LIKE '%schema_migrations'
+     UNION ALL SELECT trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE()`,
+  );
+  return rows.map(([name = '']) => name).toSorted();
+}
+
+const [NOW, OLD] = ['_dc_schema_migrations', '_schema_migrations'];
+const historyTrigger = (name: string, event: string) =>
+  `CREATE TRIGGER ${name}_no_${event.toLowerCase()} BEFORE ${event} ON ${name} FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '${name} is append-only';`;
+/** Gives the history table the name and triggers of dk 1.2. */
+const MAKE_OLD = `DROP TRIGGER ${NOW}_no_update; DROP TRIGGER ${NOW}_no_delete; RENAME TABLE ${NOW} TO ${OLD};
+  ${historyTrigger(OLD, 'UPDATE')} ${historyTrigger(OLD, 'DELETE')}`;
+
+async function historyRows(conn: Connection, name: string): Promise<string[][]> {
+  return await mysqlRows(conn, `SELECT * FROM ${name} ORDER BY run_order`);
+}
+
+/** Uat with two migrations; `renamed` checks that its history is whole, under the new name. */
+async function withHistory({ write, uat, passes, merge }: Project) {
+  write('v1_shop.sql', SHOP);
+  write('v2_a.sql', 'CREATE TABLE a (id INT PRIMARY KEY);\n');
+  await merge('main');
+  await passes('migrate --target uat');
+  const before = await historyRows(uat, NOW);
+  assert.equal(before.length, 4);
+  const renamed = async () => {
+    assert.deepEqual(await historyNames(uat), NEW_NAMES);
+    assert.deepEqual((await historyRows(uat, NOW)).slice(0, before.length), before);
+    await assert.rejects(
+      runSql(uat, `DELETE FROM ${NOW};`),
+      /_dc_schema_migrations is append-only/,
+    );
+    await assert.rejects(runSql(uat, `UPDATE ${NOW} SET patch = 9;`), /append-only/);
+    await passes('verify --target uat');
+  };
+  return { before, renamed };
+}
+
+async function renamedHistoryTable(project: Project): Promise<void> {
+  const { write, local, uat, passes, merge } = project;
+  const { before, renamed } = await withHistory(project);
+  console.log('12. the history table of dk 1.2');
+  await runSql(uat, MAKE_OLD);
+  const oldNames = await historyNames(uat);
+
+  await passes('status --target uat');
+  await passes('verify --target uat');
+  await passes('diff --target uat');
+  assert.match(await passes('migrate --target uat --dry-run'), /renames _schema_migrations/);
+  await passes('trial --target uat');
+  await passes('clone uat');
+  assert.deepEqual(await historyNames(uat), oldNames, 'reading must not rename');
+  assert.deepEqual(await historyNames(local), NEW_NAMES);
+  assert.deepEqual(await historyRows(local, NOW), before);
+
+  assert.match(await passes('migrate --target uat'), /History table renamed/);
+  await renamed();
+  assert.doesNotMatch(await passes('migrate --target uat'), /History table renamed|Backup/);
+
+  console.log('13. renamed together with a new migration');
+  await runSql(uat, MAKE_OLD);
+  write('v3_b.sql', 'CREATE TABLE b (id INT PRIMARY KEY);\n');
+  await merge('main');
+  await passes('migrate --target uat');
+  await renamed();
+}
+
+async function brokenRename(project: Project, done: number): Promise<void> {
+  const { uat, passes } = project;
+  const { renamed } = await withHistory(project);
+  console.log(`14. a rename that broke off after step ${done}`);
+  const steps = [
+    `RENAME TABLE ${OLD} TO ${NOW};`,
+    historyTrigger(NOW, 'UPDATE'),
+    historyTrigger(NOW, 'DELETE'),
+    `DROP TRIGGER ${OLD}_no_update;`,
+  ];
+  await runSql(uat, MAKE_OLD);
+  await runSql(uat, steps.slice(0, done).join('\n'));
+  await passes('verify --target uat');
+  await passes('migrate --target uat');
+  await renamed();
+}
+
+async function bothNames(project: Project): Promise<void> {
+  const { uat, fails } = project;
+  const { before } = await withHistory(project);
+  console.log('15. both names at once');
+  await runSql(uat, `CREATE TABLE ${OLD} LIKE ${NOW};`);
+  for (const args of ['status', 'verify', 'migrate', 'baseline --up-to v1']) {
+    await fails(`${args} --target uat`, /has both/);
+  }
+  assert.deepEqual(await historyRows(uat, NOW), before);
 }
 
 await withScratch(async (make) => {
@@ -405,6 +511,11 @@ await withScratch(async (make) => {
     brokenRun,
     seedsAndRequiredRows,
     olderHistoryTable,
+    renamedHistoryTable,
+    bothNames,
+    ...[1, 2, 3, 4].map((done) => async (project: Project) => {
+      await brokenRename(project, done);
+    }),
   ];
   const results = await Promise.allSettled(
     flows.map(async (flow) => {
