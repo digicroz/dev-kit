@@ -22,15 +22,18 @@ export type MakeDatabase = (like?: Connection) => Promise<Connection>;
 let current: { server: Connection; ownsServer: boolean } | null = null;
 
 async function waitForMysql(conn: Connection): Promise<void> {
+  let cause: unknown;
   for (let attempt = 0; attempt < 120; attempt++) {
     try {
       await mysqlRows(conn, 'SELECT 1');
       return;
-    } catch {
+    } catch (error) {
+      cause = error;
       await sleep(1000);
     }
   }
-  throw new Error('Throwaway MySQL did not start within 2 minutes');
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  throw new Error(`Throwaway MySQL did not start within 2 minutes: ${reason}`, { cause });
 }
 
 async function withServer<T>(use: () => Promise<T>): Promise<T> {
