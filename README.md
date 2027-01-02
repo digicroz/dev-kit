@@ -125,6 +125,23 @@ dk deploy prod
 - ✅ Creates pull request from main to stable
 - ✅ Opens PR in browser
 
+### 🤖 `dk claude`
+
+Start Claude Code with the account you pick. The choice applies to that terminal only, so two terminals can use different accounts at the same time, even in the same folder.
+
+```bash
+dk claude                         # Pick an account (or add one), then start Claude here
+dk claude personal                # Start with that account
+dk claude personal -- --continue  # Pass arguments to Claude after --
+dk claude remote personal         # Start Remote Control here with that account
+dk claude add personal            # Add an account and log in
+```
+
+- `default` is your normal login in `~/.claude`. Added accounts live in `~/.dk-claude/accounts/<name>`, which holds their login: keep it private.
+- Your global `CLAUDE.md` and your own skills are shared. History, settings, plugins and MCP logins are separate for each account.
+- Two sessions in one folder can overwrite each other's edits; use separate git worktrees if both change code.
+- Uses `claude` from your PATH, or the copy inside the VS Code extension. macOS is not supported yet.
+
 ### 🩺 `dk doctor`
 
 Run comprehensive system and environment diagnostics.
