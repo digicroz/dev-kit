@@ -9,6 +9,7 @@ import gradientString from 'gradient-string';
 import inquirer from 'inquirer';
 import ora from 'ora';
 
+import { claudeAdd, claudeStart } from '../src/commands/claude.js';
 import { clean } from '../src/commands/clean.js';
 import { clearCloneConfig, clone } from '../src/commands/clone.js';
 import { updateConfig } from '../src/commands/config.js';
@@ -173,6 +174,20 @@ function createEnhancedCommand(
   };
 }
 
+// Runs a dk claude action without the spinner, which would fight Claude for the terminal
+async function claudeAction(action: () => Promise<void>): Promise<void> {
+  try {
+    await action();
+  } catch (error) {
+    if (isCancellationError(error)) {
+      handleCancellation('Claude');
+      return;
+    }
+    console.error(chalk.red('Error:'), errorMessage(error));
+    process.exitCode = 1;
+  }
+}
+
 // Enhanced error handling and beautiful exit
 process.on('SIGINT', () => {
   // Only handle SIGINT if we're not in the middle of a prompt
@@ -330,6 +345,28 @@ async function main() {
       const cmd = createEnhancedCommand('doctor', 'Running diagnostics', doctor);
       await cmd.execute(...args);
     });
+
+  // Claude accounts
+  const claudeCommand = program
+    .command('claude')
+    .description(chalk.gray('🤖 Start Claude here with the account you pick'))
+    .argument('[account]', 'Account name; leave out to pick from a list')
+    .argument('[args...]', 'Arguments for Claude, after --')
+    .action((account: string | undefined, args: string[]) =>
+      claudeAction(() => claudeStart(account, args)),
+    );
+
+  claudeCommand
+    .command('add <name>')
+    .description(chalk.gray('➕ Add a Claude account and log in'))
+    .action((name: string) => claudeAction(() => claudeAdd(name)));
+
+  claudeCommand
+    .command('remote [account] [args...]')
+    .description(chalk.gray('📱 Start Remote Control here with the account you pick'))
+    .action((account: string | undefined, args: string[]) =>
+      claudeAction(() => claudeStart(account, ['remote-control', ...args])),
+    );
 
   // Workspace commands
   const workspaceCommand = program
